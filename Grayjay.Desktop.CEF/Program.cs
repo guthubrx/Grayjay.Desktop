@@ -513,8 +513,11 @@ namespace Grayjay.Desktop
                     rootCacheDirCmd += "--widevine-cdm-path=\"" + systemCdmPath + "\" ";
                 }
 
+                // JustCef does not answer assistive tools on macOS (no AXManualAccessibility handler),
+                // so the accessibility tree is only exposed when forced at launch.
+                string accessibilityArg = OperatingSystem.IsMacOS() ? "--force-renderer-accessibility " : "";
                 if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
-                    cefStartArgs = "--use-alloy-style --use-native " + rootCacheDirCmd + extraArgs;
+                    cefStartArgs = "--use-alloy-style --use-native " + accessibilityArg + rootCacheDirCmd + extraArgs;
                 else if (Environment.GetEnvironmentVariable("WAYLAND_DISPLAY") != null)
                     cefStartArgs = "--no-sandbox " + rootCacheDirCmd + extraArgs;
                 else
