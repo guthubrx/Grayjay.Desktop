@@ -1616,8 +1616,8 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
                             }}
                             loaderUI={
                                 <>
-                                    <img src={ic_minimize} class={styles.minimize} alt="minimize" onClick={onMinimize} style={{ transform: isMinimized() ? "rotate(-180deg)" : undefined }} />
-                                    <img src={ic_close} class={styles.close} alt="close" onClick={onClose} />
+                                    <img src={ic_minimize} class={styles.minimize} alt="minimize" role="button" onClick={onMinimize} style={{ transform: isMinimized() ? "rotate(-180deg)" : undefined }} />
+                                    <img src={ic_close} class={styles.close} alt="close" role="button" onClick={onClose} />
                                 </>
                             }
                             fullscreen={video?.state() === VideoState.Fullscreen}
@@ -1626,8 +1626,8 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
                                 setShowSettings(true);
                             }}
                         >
-                            <img src={ic_minimize} class={styles.minimize} alt="minimize" onClick={onMinimize} style={{ transform: isMinimized() ? "rotate(-180deg)" : undefined }} onDblClick={(e) => e.stopPropagation()} />
-                            <img src={ic_close} class={styles.close} alt="close" onClick={onClose} onDblClick={(e) => e.stopPropagation()} />
+                            <img src={ic_minimize} class={styles.minimize} alt="minimize" role="button" onClick={onMinimize} style={{ transform: isMinimized() ? "rotate(-180deg)" : undefined }} onDblClick={(e) => e.stopPropagation()} />
+                            <img src={ic_close} class={styles.close} alt="close" role="button" onClick={onClose} onDblClick={(e) => e.stopPropagation()} />
                             <Show when={isMinimized()}>
                                 <DragArea class={styles.draggable} onDrag={handleDrag} onIsDraggingChanged={handleIsDraggingChanged} />
                                 <ResizeHandle class={styles.resizable} onResize={handleResizeHandleDrag} onIsResizingChanged={handleIsDraggingChanged} />
