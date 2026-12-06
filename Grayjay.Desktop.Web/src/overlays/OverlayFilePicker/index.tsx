@@ -26,6 +26,7 @@ import CenteredLoader from '../../components/basics/loaders/CenteredLoader';
 export type PickerSelectionMode = 'file' | 'folder';
 export interface OverlayFilePickerProps {
   onPick?: (paths: string[]) => void;
+  onCancel?: () => void;
   selectionMode?: PickerSelectionMode;
   allowMultiple?: boolean;
   mode?: 'open' | 'save';
@@ -170,7 +171,10 @@ const OverlayFilePicker: Component<OverlayFilePickerProps> = (props) => {
     setConfirmState(null);
   }
 
-  const dismiss = () => UIOverlay.dismiss();
+  const dismiss = () => {
+    props.onCancel?.();
+    UIOverlay.dismiss();
+  };
 
   const INVALID_FILENAME_CHARS = /[<>:"/\\|?*]/;
   function validateFileName(inputPathOrName: string): string | undefined {
@@ -206,6 +210,10 @@ const OverlayFilePicker: Component<OverlayFilePickerProps> = (props) => {
         if (!exts.some(e => lower.endsWith('.' + e))) full = `${full}.${exts[0]}`;
       }
 
+      const defaultExtension = /\.[^.\\/]+$/.exec(props.defaultFileName ?? '')?.[0];
+      const typedName = full.split(/[\\/]/).pop() ?? '';
+      if (defaultExtension && !/\.(?=[0-9]*[A-Za-z])[A-Za-z0-9]{1,5}$/.test(typedName)) full = `${full.replace(/\.+$/, '')}${defaultExtension}`;
+
       try {
         const st2 = await LocalBackend.stat(full);
         if (st2?.type === 'folder') { setErrorMsg("Target is a folder. Pick a file name."); return; }
@@ -220,7 +228,7 @@ const OverlayFilePicker: Component<OverlayFilePickerProps> = (props) => {
       } catch { /* missing => OK */ }
 
       props.onPick?.([full]);
-      dismiss();
+      UIOverlay.dismiss();
   };
   const openSelected = async () => {
     if (isSaveMode()) {
@@ -272,7 +280,7 @@ const OverlayFilePicker: Component<OverlayFilePickerProps> = (props) => {
       }
 
       props.onPick?.(stats.map(s => s.path));
-      dismiss();
+      UIOverlay.dismiss();
     } catch (e: any) {
       setErrorMsg(e?.message ?? "Failed to validate selection.");
     }
@@ -450,7 +458,7 @@ const OverlayFilePicker: Component<OverlayFilePickerProps> = (props) => {
     if (currentBreadcrumbs.length >= 2)
       setCurrentDirectory(currentBreadcrumbs[currentBreadcrumbs.length - 2].path);
     else
-      UIOverlay.dismiss();
+      dismiss();
     return true;
   }
 
@@ -579,6 +587,12 @@ const OverlayFilePicker: Component<OverlayFilePickerProps> = (props) => {
                       const fp = fullPath();
                       if (!fp) return;
 
+                      // Saving keeps the typed file name; folders are only entered.
+                      if (isSaveMode() && it.type === 'folder') {
+                        setErrorMsg();
+                        return;
+                      }
+
                       if (allowMultiple() && e?.shiftKey && lastClickedIndex !== undefined) {
                         const lci = lastClickedIndex?.();
                         const i = index();
@@ -681,6 +695,7 @@ const OverlayFilePicker: Component<OverlayFilePickerProps> = (props) => {
               position:relative;
               width: 420px; height: auto;
               grid-template-rows: auto 1fr auto;
+              grid-template-columns: minmax(0, 1fr);
               border-radius: 12px;
               border: 1px solid #2E2E2E;
               background: #141414;
@@ -714,7 +729,7 @@ const OverlayFilePicker: Component<OverlayFilePickerProps> = (props) => {
               </div>
             </div>
 
-            <div style="padding: 16px; color:#EDEDED; line-height:1.5; white-space:pre-wrap;">
+            <div style="padding: 16px; color:#EDEDED; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere;">
               {confirmState()!.message}
             </div>
 

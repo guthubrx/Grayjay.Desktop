@@ -362,7 +362,7 @@ export function swap(a: any[], index1: number, index2: number) {
   return a;
 }
 
-export function shuffleArray(array: any[]) {
+export function shuffleArray<T>(array: T[]): T[] {
   for (let i = array.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [array[i], array[j]] = [array[j], array[i]];
@@ -607,4 +607,17 @@ export async function getDefaultPlaybackSpeed() {
         case 8: return 2.25;
         default: return 1.0;
     }
+}
+
+// Same index order as PlaybackSettings.GetPrimaryLanguage on the backend.
+const PRIMARY_AUDIO_LANGUAGES = ["en", "es", "de", "fr", "ja", "ko", "th", "vi", "id", "hi", "ar", "tr", "ru", "pt", "zh", "it"];
+
+export async function getPrimaryAudioLanguage(): Promise<string | null> {
+    const value = (await SettingsBackend.settings())?.object?.playback?.primaryLanguage;
+    return (typeof value === "number") ? (PRIMARY_AUDIO_LANGUAGES[value] ?? null) : null;
+}
+
+export async function getPreferOriginalAudio(): Promise<boolean> {
+    const value = (await SettingsBackend.settings())?.object?.playback?.preferOriginalAudio;
+    return value !== false;
 }

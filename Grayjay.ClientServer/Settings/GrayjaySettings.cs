@@ -156,7 +156,8 @@ namespace Grayjay.ClientServer.Settings
         public class PlaybackSettings
         {
             [SettingsField("Primary Language", SettingsField.DROPDOWN, "", -1)]
-            [SettingsDropdownOptions("English")]
+            // Same order and codes as Android's audio_languages array and Settings.getPrimaryLanguage.
+            [SettingsDropdownOptions("English", "Spanish", "German", "French", "Japanese", "Korean", "Thai", "Vietnamese", "Indonesian", "Hindi", "Arabic", "Turkish", "Russian", "Portuguese", "Chinese", "Italian")]
             public int PrimaryLanguage { get; set; } = 0;
 
             public string GetPrimaryLanguage()
@@ -174,10 +175,11 @@ namespace Grayjay.ClientServer.Settings
                     8 => "id",
                     9 => "hi",
                     10 => "ar",
-                    11 => "tu",
+                    11 => "tr",
                     12 => "ru",
                     13 => "pt",
                     14 => "zh",
+                    15 => "it",
                     _ => null
                 };
             }
@@ -250,6 +252,7 @@ namespace Grayjay.ClientServer.Settings
             [SettingsField("Preferred Quality", SettingsField.DROPDOWN, "Default quality for watching a video", 2)]
             [SettingsDropdownOptions("Automatic (1080p)", "2160p", "1440p", "1080p", "720p", "480p", "360p", "240p", "144p")]
             public int PreferredQuality { get; set; } = 0;
+            public int GetPreferredQualityHeight() => QualityIndexToHeight(PreferredQuality);
             public int GetPreferredQualityPixelCount()
             {
                 int height = QualityIndexToHeight(PreferredQuality);
@@ -333,6 +336,13 @@ namespace Grayjay.ClientServer.Settings
             [SettingsField("Live Chat Webview", SettingsField.TOGGLE, "Use the live chat web window when available over the native window", 9)]
             public bool UseLiveChatWindow { get; set; } = true;
 
+            [SettingsField("Native UMP Playback", SettingsField.TOGGLE, "Allow plugins to provide native UMP (SABR) streams. Plugins may need a reload after changing this.", 10)]
+            public bool NativeUmp { get; set; } = true;
+
+            [SettingsField("Warm Up Widevine at Startup", SettingsField.TOGGLE, "Start the installed Widevine playback helper at app startup to reduce the delay before playing protected videos. Uses additional memory. Requires restart", 11)]
+            [SettingsAdvanced]
+            public bool WarmupWidevineOnStartup { get; set; } = false;
+
             //[SettingsField("Hide Known Broken Livechats", SettingsField.TOGGLE, "Some live chats are known to have compatibility issues with desktop, this setting disables those (Recommended)", 7)]
             //public bool HideBrokenLivechats { get; set; } = true;
         }
@@ -396,8 +406,6 @@ namespace Grayjay.ClientServer.Settings
         {
             [SettingsField("Enabled", SettingsField.TOGGLE, "Enable casting", 0)]
             public bool Enabled { get; set; } = true;
-            [SettingsField("Experimental", SettingsField.TOGGLE, "Enable experimental casting backend. Requires restart", 0)]
-            public bool Experimental { get; set; } = true;
         }
         
 
@@ -461,7 +469,26 @@ namespace Grayjay.ClientServer.Settings
             public bool PluginUpdates { get; set; } = true;
         }
 
-        [SettingsField("Info", SettingsField.GROUP, "", 13)]
+        [SettingsField("Browser", SettingsField.GROUP, "Configure the embedded browser", 12)]
+        public BrowserSettings Browser { get; set; } = new BrowserSettings();
+        public class BrowserSettings
+        {
+            [SettingsField("Disable Sandbox", SettingsField.TOGGLE, "Linux only. Run the embedded browser without the Chromium sandbox. Only use this if pages crash or stay blank. Requires restart", 0)]
+            [SettingsAdvanced]
+            public bool DisableSandbox { get; set; } = false;
+        }
+
+        [SettingsField("Updater", SettingsField.GROUP, "", 13)]
+        public UpdaterSettings Updater { get; } = new UpdaterSettings();
+
+        public class UpdaterSettings
+        {
+
+            [SettingsField("Run Updater as Administrator", SettingsField.TOGGLE, "Runs the updater as administrator, may avoid issues for some users. (Only works for Windows)", 0)]
+            public bool UpdaterAsAdmin { get; set; } = false;
+        }
+
+        [SettingsField("Info", SettingsField.GROUP, "", 14)]
         public InfoData Info { get; } = new InfoData();
 
         public class InfoData

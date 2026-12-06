@@ -1,7 +1,10 @@
 ﻿using System.Globalization;
 using System.Net;
+using System.Text;
 using Grayjay.ClientServer.Controllers;
 using Grayjay.ClientServer.Proxy;
+using Grayjay.ClientServer.Sabr;
+using Grayjay.ClientServer.Sabr.Cast;
 using Grayjay.ClientServer.States;
 using Grayjay.Desktop.POC;
 using Grayjay.Engine.Models.Video.Additions;
@@ -57,7 +60,7 @@ namespace Grayjay.ClientServer
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.ConfigureKestrel(serverOptions =>
             {
-                serverOptions.Listen(IPAddress.Any, 0);
+                serverOptions.ListenAnyIP(0);
             });
 
             _app = builder.Build();
@@ -75,6 +78,64 @@ namespace Grayjay.ClientServer
                     BaseUrl = BaseUrl.Substring(0, BaseUrl.Length - 1);
             });
 
+            AddCorsHandler("/ump/cast/manifest", [ "GET", "HEAD", "OPTIONS" ]);
+            _app.MapMethods("/ump/cast/manifest", [ "GET", "HEAD" ], (HttpContext context, string id) =>
+            {
+                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
+                context.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
+                var cast = UmpCasting.Get(id);
+                if (cast == null)
+                    return Results.NotFound();
+                var manifest = UmpCasting.ManifestFor(cast);
+                if (string.IsNullOrEmpty(manifest))
+                    return Results.StatusCode(503);
+                return Results.Content(manifest, "application/dash+xml");
+            });
+            AddCorsHandler("/ump/cast/init", [ "GET", "OPTIONS" ]);
+            _app.MapGet("/ump/cast/init", async (HttpContext context, string id, string role) =>
+            {
+                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
+                var cast = UmpCasting.Get(id);
+                if (cast?.Proxy == null)
+                    return Results.NotFound();
+                var roleId = role == "audio" ? SabrSession.ROLE_AUDIO : SabrSession.ROLE_VIDEO;
+                var format = roleId == SabrSession.ROLE_AUDIO ? cast.Proxy.AudioFormat : cast.Proxy.VideoFormat;
+                var data = await cast.Proxy.GetInitAsync(roleId);
+                if (data == null || format == null)
+                    return Results.StatusCode(504);
+                return Results.Bytes(data, format.ContainerMimeType);
+            });
+            AddCorsHandler("/ump/cast/seg", [ "GET", "OPTIONS" ]);
+            _app.MapGet("/ump/cast/seg", async (HttpContext context, string id, string role, int n) =>
+            {
+                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
+                var cast = UmpCasting.Get(id);
+                if (cast?.Proxy == null)
+                    return Results.NotFound();
+                var roleId = role == "audio" ? SabrSession.ROLE_AUDIO : SabrSession.ROLE_VIDEO;
+                var format = roleId == SabrSession.ROLE_AUDIO ? cast.Proxy.AudioFormat : cast.Proxy.VideoFormat;
+                var data = await cast.Proxy.GetSegmentAsync(roleId, n);
+                if (data == null || format == null)
+                    return Results.NotFound();
+                return Results.Bytes(data, format.ContainerMimeType);
+            });
+            AddCorsHandler("/ump/cast/sub", [ "GET", "OPTIONS" ]);
+            _app.MapGet("/ump/cast/sub", (HttpContext context, string id) =>
+            {
+                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
+                var cast = UmpCasting.Get(id);
+                if (cast?.SubtitleBytes == null)
+                    return Results.NotFound();
+                return Results.Bytes(cast.SubtitleBytes, cast.SubtitleContentType ?? "text/vtt");
+            });
+            AddCorsHandler("/ump/cast/time", [ "GET", "OPTIONS" ]);
+            _app.MapGet("/ump/cast/time", (HttpContext context) =>
+            {
+                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
+                context.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
+                return Results.Text(DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture), "text/plain");
+            });
+
             AddCorsHandler("/details/SourceDash", [ "GET", "HEAD", "OPTIONS" ]);
             _app.MapMethods("/details/SourceDash", [ "HEAD" ], async (HttpContext context, int videoIndex, int audioIndex, int subtitleIndex, bool videoIsLocal = false, bool audioIsLocal = false, bool subtitleIsLocal = false) =>
             {
@@ -85,7 +146,7 @@ namespace Grayjay.ClientServer
                     return Results.BadRequest("No active casting device.");
 
                 //TODO: Make sure this does not get recalled every HEAD/GET call
-                (var task, var metadata) = DetailsController.GenerateSourceDash(context.GetState(), videoIndex, audioIndex, subtitleIndex, videoIsLocal, audioIsLocal, subtitleIsLocal, new ProxySettings(false, proxyAddress: activeDevice.LocalEndPoint?.Address));
+                (var task, var metadata) = DetailsController.GenerateSourceDash(context.GetState(), videoIndex, audioIndex, subtitleIndex, videoIsLocal, audioIsLocal, subtitleIsLocal, new ProxySettings(false, proxyAddress: activeDevice.MediaAddress));
                 var contentLength = (await task).Length;
                 context.Response.Headers["Content-Length"] = contentLength.ToString();
                 context.Response.Headers["Content-Type"] = "application/dash+xml";
@@ -99,8 +160,64 @@ namespace Grayjay.ClientServer
                 if (activeDevice == null)
                     return Results.BadRequest("No active casting device.");
 
-                (var task, var metadata) = DetailsController.GenerateSourceDash(context.GetState(), videoIndex, audioIndex, subtitleIndex, videoIsLocal, audioIsLocal, subtitleIsLocal, new ProxySettings(false, proxyAddress: activeDevice.LocalEndPoint?.Address, exposeLocalAsAny: true));
+                (var task, var metadata) = DetailsController.GenerateSourceDash(context.GetState(), videoIndex, audioIndex, subtitleIndex, videoIsLocal, audioIsLocal, subtitleIsLocal, new ProxySettings(false, proxyAddress: activeDevice.MediaAddress, exposeLocalAsAny: true));
                 return Results.Content(await task, "application/dash+xml");
+            });
+
+            AddCorsHandler("/details/SourceDashUrl", [ "GET", "HEAD", "OPTIONS" ]);
+            _app.MapMethods("/details/SourceDashUrl", [ "HEAD" ], async (HttpContext context, int videoIndex, int subtitleIndex = -1, bool subtitleIsLocal = false) =>
+            {
+                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
+
+                var activeDevice = StateCasting.Instance.ActiveDevice;
+                if (activeDevice == null)
+                    return Results.BadRequest("No active casting device.");
+
+                string mpd;
+                try
+                {
+                    mpd = await DetailsController.GetOrGenerateSourceDashUrl(context.GetState(), videoIndex, subtitleIndex, subtitleIsLocal, new ProxySettings(false, proxyAddress: activeDevice.MediaAddress, exposeLocalAsAny: true));
+                }
+                catch (DetailsController.SupersededDashRequestException)
+                {
+                    return Results.Text("The video changed while the DASH manifest was generated", statusCode: 409);
+                }
+                context.Response.Headers["Content-Length"] = Encoding.UTF8.GetByteCount(mpd).ToString();
+                context.Response.Headers["Content-Type"] = "application/dash+xml";
+                return Results.StatusCode(200);
+            });
+            _app.MapGet("/details/SourceDashUrl", async (HttpContext context, int videoIndex, int subtitleIndex = -1, bool subtitleIsLocal = false) =>
+            {
+                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
+
+                var activeDevice = StateCasting.Instance.ActiveDevice;
+                if (activeDevice == null)
+                    return Results.BadRequest("No active casting device.");
+
+                try
+                {
+                    var mpd = await DetailsController.GetOrGenerateSourceDashUrl(context.GetState(), videoIndex, subtitleIndex, subtitleIsLocal, new ProxySettings(false, proxyAddress: activeDevice.MediaAddress, exposeLocalAsAny: true));
+                    return Results.Content(mpd, "application/dash+xml");
+                }
+                catch (DetailsController.SupersededDashRequestException)
+                {
+                    return Results.Text("The video changed while the DASH manifest was generated", statusCode: 409);
+                }
+            });
+
+            AddCorsHandler("/proxy/DashRelative/{token}/{**path}", [ "GET", "HEAD", "OPTIONS" ]);
+            _app.MapMethods("/proxy/DashRelative/{token}/{**path}", [ "GET", "HEAD" ], async (HttpContext context, string token, string? path) =>
+            {
+                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
+
+                var activeDevice = StateCasting.Instance.ActiveDevice;
+                if (activeDevice == null)
+                {
+                    context.Response.StatusCode = 400;
+                    return;
+                }
+
+                await ProxyController.ServeDashRelativeAsync(context, token, path);
             });
 
             AddCorsHandler("/details/SourceHLS", [ "GET", "HEAD", "OPTIONS" ]);
@@ -113,7 +230,7 @@ namespace Grayjay.ClientServer
                 if (activeDevice == null)
                     return Results.BadRequest("No active casting device.");
 
-                var content = await DetailsController.GenerateSourceHLS(context.GetState(), videoIndex, audioIndex, subtitleIndex, subtitleIsLocal, new ProxySettings(false, proxyAddress: activeDevice.LocalEndPoint?.Address), modifierId);
+                var content = await DetailsController.GenerateSourceHLS(context.GetState(), videoIndex, audioIndex, subtitleIndex, subtitleIsLocal, new ProxySettings(false, proxyAddress: activeDevice.MediaAddress), modifierId);
                 context.Response.Headers["Content-Length"] = content.Length.ToString();
                 context.Response.Headers["Content-Type"] = "application/x-mpegurl";
                 return Results.StatusCode(200);
@@ -127,7 +244,7 @@ namespace Grayjay.ClientServer
                 if (activeDevice == null)
                     return Results.BadRequest("No active casting device.");
 
-                var content = await DetailsController.GenerateSourceHLS(context.GetState(), videoIndex, audioIndex, subtitleIndex, subtitleIsLocal, new ProxySettings(false, proxyAddress: activeDevice.LocalEndPoint?.Address, exposeLocalAsAny: true), modifierId);
+                var content = await DetailsController.GenerateSourceHLS(context.GetState(), videoIndex, audioIndex, subtitleIndex, subtitleIsLocal, new ProxySettings(false, proxyAddress: activeDevice.MediaAddress, exposeLocalAsAny: true), modifierId);
                 return Results.Content(content, "application/x-mpegurl");
             });
             
@@ -181,74 +298,30 @@ namespace Grayjay.ClientServer
             });
 
 
-            AddCorsHandler("/details/StreamLocalVideoSource", [ "GET", "HEAD", "OPTIONS" ]);
-            _app.MapMethods("/details/StreamLocalVideoSource", [ "HEAD" ], (HttpContext context, int index) =>
+            foreach (var kind in new[] { "Video", "Audio", "Subtitle" })
             {
-                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
-
-                var local = DetailsController.EnsureLocal(context.GetState());
-                var source = local.VideoSources[index];
-                var contentLength = new FileInfo(source.FilePath).Length;
-
-                context.Response.Headers["Content-Length"] = contentLength.ToString();
-                context.Response.Headers["Content-Type"] = source.Container;
-                return Results.StatusCode(200);
-            });
-            _app.MapGet("/details/StreamLocalVideoSource", (HttpContext context, int index) =>
-            {
-                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
-
-                var local = DetailsController.EnsureLocal(context.GetState());
-                var source = local.VideoSources[index];
-                var stream = new FileStream(source.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                return Results.File(stream, source.Container, enableRangeProcessing: true);
-            });
-
-            AddCorsHandler("/details/StreamLocalAudioSource", [ "GET", "HEAD", "OPTIONS" ]);
-            _app.MapMethods("/details/StreamLocalAudioSource", [ "HEAD" ], (HttpContext context, int index) =>
-            {
-                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
-
-                var local = DetailsController.EnsureLocal(context.GetState());
-                var source = local.AudioSources[index];
-                var contentLength = new FileInfo(source.FilePath).Length;
-                
-                context.Response.Headers["Content-Length"] = contentLength.ToString();
-                context.Response.Headers["Content-Type"] = source.Container;
-                return Results.StatusCode(200);
-            });
-            _app.MapGet("/details/StreamLocalAudioSource", (HttpContext context, int index) =>
-            {
-                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
-
-                var local = DetailsController.EnsureLocal(context.GetState());
-                var source = local.AudioSources[index];
-                var stream = new FileStream(source.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                return Results.File(stream, source.Container, enableRangeProcessing: true);
-            });
-
-            AddCorsHandler("/details/StreamLocalSubtitleSource", [ "GET", "HEAD", "OPTIONS" ]);
-            _app.MapMethods("/details/StreamLocalSubtitleSource", [ "HEAD" ], (HttpContext context, int index) =>
-            {
-                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
-
-                var local = DetailsController.EnsureLocal(context.GetState());
-                var source = local.SubtitleSources[index];
-                var contentLength = new FileInfo(source.FilePath).Length;
-
-                context.Response.Headers["Content-Length"] = contentLength.ToString();
-                context.Response.Headers["Content-Type"] = source.Format;
-                return Results.StatusCode(200);
-            });
-            _app.MapGet("/details/StreamLocalSubtitleSource", (HttpContext context, int index) =>
-            {
-                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
-
-                var local = DetailsController.EnsureLocal(context.GetState());
-                var source = local.SubtitleSources[index];
-                var stream = new FileStream(source.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                return Results.File(stream, source.Format, enableRangeProcessing: true);
-            });
+                var route = $"/details/StreamLocal{kind}Source";
+                AddCorsHandler(route, [ "GET", "HEAD", "OPTIONS" ]);
+                _app.MapMethods(route, [ "HEAD" ], (HttpContext context, string id) =>
+                {
+                    context.Response.Headers["Access-Control-Allow-Origin"] = "*";
+                    var (stream, contentType) = context.GetState().LocalMedia.Open(id);
+                    using (stream)
+                    {
+                        context.Response.Headers["Content-Length"] = stream.Length.ToString();
+                        context.Response.Headers["Content-Type"] = contentType;
+                    }
+                    return Results.StatusCode(200);
+                });
+                _app.MapGet(route, (HttpContext context, string id) =>
+                {
+                    context.Response.Headers["Access-Control-Allow-Origin"] = "*";
+                    var (stream, contentType) = context.GetState().LocalMedia.Open(id);
+                    return Results.File(stream, contentType, enableRangeProcessing: true);
+                });
+            }
+            AddCorsHandler("/details/LocalDash", [ "GET", "HEAD", "OPTIONS" ]);
+            MapLocalDashEndpoint(_app);
 
             AddCorsHandler("/details/StreamSubtitleFile", [ "GET", "HEAD", "OPTIONS" ]);
             _app.MapMethods("/details/StreamSubtitleFile", [ "HEAD" ], (HttpContext context, int index) =>
@@ -280,21 +353,21 @@ namespace Grayjay.ClientServer
 
             AddCorsHandler("/details/Subtitle", [ "GET", "HEAD", "OPTIONS" ]);
 
-            _app.MapMethods("/details/Subtitle", [ "HEAD" ], async (HttpContext context, int subtitleIndex, bool subtitleIsLocal = false, string? modifierId = null) =>
+            _app.MapMethods("/details/Subtitle", [ "HEAD" ], async (HttpContext context, int subtitleIndex, bool subtitleIsLocal = false, string? modifierId = null, string? localMediaId = null, bool asVtt = false) =>
             {
                 context.Response.Headers["Access-Control-Allow-Origin"] = "*";
 
-                var (bytes, contentType) = await DetailsController.GetSubtitleBytesAsync(context.GetState(), subtitleIndex, subtitleIsLocal, modifierId);
+                var (bytes, contentType) = await DetailsController.GetSubtitleBytesAsync(context.GetState(), subtitleIndex, subtitleIsLocal, modifierId, localMediaId, asVtt);
                 context.Response.Headers["Content-Length"] = bytes.Length.ToString();
                 context.Response.Headers["Content-Type"] = contentType;
                 return Results.StatusCode(200);
             });
 
-            _app.MapGet("/details/Subtitle", async (HttpContext context, int subtitleIndex, bool subtitleIsLocal = false, string? modifierId = null) =>
+            _app.MapGet("/details/Subtitle", async (HttpContext context, int subtitleIndex, bool subtitleIsLocal = false, string? modifierId = null, string? localMediaId = null, bool asVtt = false) =>
             {
                 context.Response.Headers["Access-Control-Allow-Origin"] = "*";
 
-                var (bytes, contentType) = await DetailsController.GetSubtitleBytesAsync(context.GetState(), subtitleIndex, subtitleIsLocal, modifierId);
+                var (bytes, contentType) = await DetailsController.GetSubtitleBytesAsync(context.GetState(), subtitleIndex, subtitleIsLocal, modifierId, localMediaId, asVtt);
                 return Results.File(bytes, contentType);
             });
 
@@ -310,7 +383,7 @@ namespace Grayjay.ClientServer
 
                 var state = context.GetState();
                 var baseUri = $"{context.Request.Scheme}://{context.Request.Host.Value}";
-                var subtitleUrl = BuildSubtitleUrl(baseUri, state, subtitleIndex, subtitleIsLocal, modifierId);
+                var subtitleUrl = BuildSubtitleUrl(baseUri, state, subtitleIndex, subtitleIsLocal, modifierId) + "&asVtt=true";
 
                 var dur = GetVideoDurationSecondsOrFallback(state);
                 var m3u8 = GenerateSingleSegmentSubtitlePlaylist(subtitleUrl, dur);
@@ -330,7 +403,7 @@ namespace Grayjay.ClientServer
 
                 var state = context.GetState();
                 var baseUri = $"{context.Request.Scheme}://{context.Request.Host.Value}";
-                var subtitleUrl = BuildSubtitleUrl(baseUri, state, subtitleIndex, subtitleIsLocal, modifierId);
+                var subtitleUrl = BuildSubtitleUrl(baseUri, state, subtitleIndex, subtitleIsLocal, modifierId) + "&asVtt=true";
 
                 var dur = GetVideoDurationSecondsOrFallback(state);
                 var m3u8 = GenerateSingleSegmentSubtitlePlaylist(subtitleUrl, dur);
@@ -346,6 +419,11 @@ namespace Grayjay.ClientServer
             var url = $"{baseUri}/Details/Subtitle?subtitleIndex={subtitleIndex}" +
                     $"&subtitleIsLocal={subtitleIsLocal}" +
                     $"&windowId={state.WindowID}";
+
+            if (subtitleIsLocal)
+            {
+                url += $"&localMediaId={RegisterLocalSubtitle(state, subtitleIndex)}";
+            }
 
             if (!string.IsNullOrEmpty(modifierId))
                 url += $"&modifierId={Uri.EscapeDataString(modifierId)}";
@@ -404,6 +482,15 @@ namespace Grayjay.ClientServer
                 $"#EXTINF:{dur},\n" +
                 subtitleUrl + "\n" +
                 "#EXT-X-ENDLIST\n";
+        }
+
+        public static void MapLocalDashEndpoint(IEndpointRouteBuilder routes)
+        {
+            routes.MapMethods("/details/LocalDash", [ "GET", "HEAD" ], (HttpContext context, string id) =>
+            {
+                context.Response.Headers["Access-Control-Allow-Origin"] = "*";
+                return Results.Content(context.GetState().LocalMedia.GetManifest(id), "application/dash+xml");
+            });
         }
 
         private void AddCorsHandler(string url, string[] methods)

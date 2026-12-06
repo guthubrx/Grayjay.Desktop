@@ -2,6 +2,8 @@
     width: 100%;
     height: 100%;
     position: relative;
+    /* Keeps the controls' z-indexes (the progress bar uses 999) below app dialogs. */
+    isolation: isolate;
     /*padding: 24px;*/
     background-color: black;
 }
@@ -13,6 +15,7 @@
 .containerFullscreen {
     width: 100vw;
     height: 100vh;
+    isolation: isolate;
 }
 
 .containerFullscreen:focus {
@@ -107,6 +110,13 @@
     justify-content: center;
 }
 
+.protectedPlaybackStatus {
+    position: absolute;
+    top: calc(50% + 40px);
+    padding: 0 20px;
+    text-align: center;
+}
+
 .controlsFullscreen {
     position: absolute;
     top: 0;
@@ -173,7 +183,13 @@
     box-sizing: border-box;
     line-height: 1.25;
     text-align: center;
+    white-space: pre-line;
 }
+
+.captionsContainer div:empty {
+    display: none;
+}
+
 .speedChip {
     position: absolute;
     top: 16px;

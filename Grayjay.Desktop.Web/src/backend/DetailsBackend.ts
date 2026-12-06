@@ -6,10 +6,16 @@ import { IPlatformContent } from "./models/content/IPlatformContent";
 import { IPlatformPostDetails } from "./models/content/IPlatformPostDetails";
 import { IChapter } from "./models/contentDetails/IChapter";
 import { IPlatformVideoDetails } from "./models/contentDetails/IPlatformVideoDetails";
+import { ISeekThumbnailResult } from "./models/contentDetails/ISeekThumbnail";
 import { IVideoDownload } from "./models/downloads/IVideoDownload";
 import { IVideoLocal } from "./models/downloads/IVideoLocal";
 import { Pager } from "./models/pagers/Pager";
 
+
+// The backend applies only the newest load or close per window.
+// Ids only grow within a page: every page load gets a new WindowID and so a new backend state.
+let lastVideoRequestId = 0;
+const pendingVideoRequestIds = new Set<number>();
 
 export abstract class DetailsBackend {
 
@@ -20,8 +26,27 @@ export abstract class DetailsBackend {
         return await Backend.GET("/details/PostCurrent");
     }
 
-    static async videoLoad(url: string): Promise<IVideoLoadResult> {
-        return await Backend.GET("/details/VideoLoad?url=" + encodeURIComponent(url));
+    static nextVideoRequestId(): number {
+        return ++lastVideoRequestId;
+    }
+    static async videoLoad(url: string, requestId: number = DetailsBackend.nextVideoRequestId(), freshClient = false): Promise<IVideoLoadResult> {
+        pendingVideoRequestIds.add(requestId);
+        try {
+            const result: IVideoLoadResult = await Backend.GET("/details/VideoLoad?url=" + encodeURIComponent(url) + "&requestId=" + requestId + "&freshClient=" + freshClient);
+            // A load or close sent after this one owns the view, even when its response arrives first.
+            return DetailsBackend.isNewestVideoRequest(requestId) ? { ...result, requestId } : { ...result, requestId, superseded: true };
+        } finally {
+            pendingVideoRequestIds.delete(requestId);
+        }
+    }
+    static async videoClose(): Promise<void> {
+        await Backend.GET("/details/VideoClose?requestId=" + (++lastVideoRequestId));
+    }
+    static isNewestVideoRequest(requestId: number): boolean {
+        return requestId === lastVideoRequestId;
+    }
+    static isNewestVideoLoadPending(): boolean {
+        return pendingVideoRequestIds.has(lastVideoRequestId);
     }
     static async videoPrepare(url: string): Promise<IVideoPrepareResult> {
         return await Backend.GET("/details/VideoPrepare?url=" + encodeURIComponent(url));
@@ -57,6 +82,9 @@ export abstract class DetailsBackend {
     static async getVideoChapters(url: string): Promise<IChapter[]> {
         return await Backend.GET("/details/getVideoChapters?url=" + encodeURIComponent(url));
     }
+    static async getSeekThumbnail(url: string, positionMs: number): Promise<ISeekThumbnailResult | undefined> {
+        return await Backend.GET(`/details/GetSeekThumbnail?url=${encodeURIComponent(url)}&positionMs=${positionMs}`);
+    }
 
     static async repliesLoad(commentId: string, replyId?: string): Promise<PagerResult<RefItem<ISerializedComment>>> {
         return await Backend.GET("/details/RepliesLoad?commentId=" + commentId + "&replyId=" + replyId);
@@ -85,6 +113,9 @@ export abstract class DetailsBackend {
     static async sourceAuto(url: string): Promise<ISourceDirectDescriptor> {
         return await Backend.GET(`/details/SourceAuto?url=${encodeURIComponent(url)}`) as ISourceDirectDescriptor;
     }
+    static async sourceFallback(url: string, videoIndex: number, audioIndex: number, videoIsLocal: boolean, audioIsLocal: boolean): Promise<ISourceFallbackResult | undefined> {
+        return await Backend.GET(`/details/SourceFallback?url=${encodeURIComponent(url)}&videoIndex=${videoIndex}&audioIndex=${audioIndex}&videoIsLocal=${videoIsLocal}&audioIsLocal=${audioIsLocal}`);
+    }
     static async sourceProxy(url: string, videoIndex: number, videoIsLocal: boolean, audioIndex: number, audioIsLocal: boolean, subtitleIndex: number, subtitleIsLocal: boolean, tag: string): Promise<ISourceDirectDescriptor> {
         return await Backend.GET(`/details/SourceProxy?url=${encodeURIComponent(url)}&videoIndex=${videoIndex}&audioIndex=${audioIndex}&subtitleIndex=${subtitleIndex}&videoIsLocal=${videoIsLocal}&audioIsLocal=${audioIsLocal}&subtitleIsLocal=${subtitleIsLocal}&tag=${encodeURIComponent(tag)}`) as ISourceDirectDescriptor;
     }
@@ -106,7 +137,10 @@ export interface IVideoLoadResult {
     manifestReady?: boolean,
     mediaReady?: boolean,
     mediaBytes?: number,
-    throughputMbps?: number
+    throughputMbps?: number,
+    superseded?: boolean,
+    // Set by DetailsBackend.videoLoad, not by the backend.
+    requestId?: number
 }
 export interface IVideoPrepareResult {
     url: string,
@@ -122,6 +156,14 @@ export interface IPostLoadResult {
     post: IPlatformPostDetails
 }
 
+export interface ISourceDrm {
+    keySystem: string;
+    licenseUrl: string;
+    serviceCertificate?: string;
+    certificateUrl?: string;
+    subtitleUrl?: string;
+}
+
 export interface ISourceDirectDescriptor {
     url: string;
     type: string;
@@ -131,4 +173,12 @@ export interface ISourceDirectDescriptor {
     videoIsLocal?: boolean;
     audioIsLocal?: boolean;
     subtitleIsLocal?: boolean;
+    drm?: ISourceDrm;
+    hasFallbackSource?: boolean;
+}
+
+export interface ISourceFallbackResult {
+    sources: IPlatformVideoDetails["video"];
+    videoIndex: number;
+    audioIndex: number;
 }

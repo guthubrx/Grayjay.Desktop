@@ -23,6 +23,7 @@ import { ChapterType, IChapter } from "../../../backend/models/contentDetails/IC
 import { IPlatformVideoDetails } from "../../../backend/models/contentDetails/IPlatformVideoDetails";
 import { IVideoHighlightPromotionSegment } from "../../../backend/models/highlights/IVideoHighlightPromotionSegment";
 import { IVideoHighlightSegment } from "../../../backend/models/highlights/IVideoHighlightSegment";
+import SeekThumbnailView from "../SeekThumbnailView";
 const SMART_CHAPTER_TOOLTIP_WIDTH = 340;
 export type SmartChapterFilter = "video" | "smart" | "good" | "top" | "strong";
 
@@ -107,6 +108,18 @@ const PlayerControlsView: Component<PlayerControlsProps> = (props) => {
     const [progressBarSmartChapterHovering$, setProgressBarSmartChapterHovering] = createSignal(-1);
     const [smartChapterHoverPercent$, setSmartChapterHoverPercent] = createSignal(50);
     const [smartChapterFilterMenuOpen$, setSmartChapterFilterMenuOpen] = createSignal(false);
+    const [seekHover, setSeekHover] = createSignal<{ positionMs: number; left: number }>();
+
+    const updateSeekHover = (e: MouseEvent) => {
+        const d = progressBarDimensions();
+        const duration = props.duration.as("milliseconds");
+        if (props.isLive || !Number.isFinite(duration) || duration <= 0 || d.width <= 0) return;
+        const offset = Math.min(d.width, Math.max(0, e.clientX - d.left));
+        setSeekHover({
+            positionMs: Math.min(duration - 1, offset / d.width * duration),
+            left: d.offsetLeft + Math.max(Math.min(80, d.width / 2), Math.min(d.width - 80, offset))
+        });
+    };
 
     const [progressBarDimensions, setProgressBarDimensions] = createSignal({left: 0, width: 0, offsetLeft: 0});
     const calculateWidth = (current: Duration, total: Duration, progressBarWidth: number) => {
@@ -116,6 +129,7 @@ const PlayerControlsView: Component<PlayerControlsProps> = (props) => {
     };
 
     const startScrubbing = (e: MouseEvent) => {
+        updateSeekHover(e);
         scrubbing = true;
         props.onSetScrubbing?.(scrubbing);
         props.onInteraction?.();
@@ -173,12 +187,14 @@ const PlayerControlsView: Component<PlayerControlsProps> = (props) => {
     };
 
     const onMouseOut = (e: MouseEvent) => {
+        setSeekHover(undefined);
         stopScrubbing(e);
         stopChangingVolume(e);
         setProgressBarChapterHovering(-1);
         setProgressBarSmartChapterHovering(-1);
     }
     const onMouseMove = (e: MouseEvent) => {
+        updateSeekHover(e);
         scrub(e);
         changeVolume(e);
         props.onInteraction?.();
@@ -851,6 +867,9 @@ const PlayerControlsView: Component<PlayerControlsProps> = (props) => {
                 </Show>
             </div>
             <div class={styles.progressBarHandle} style={{ left: `${progressHandleLeft()}px` }} />
+            <Show when={props.video} keyed>{video =>
+                <SeekThumbnailView url={video.url} positionMs={seekHover()?.positionMs} left={seekHover()?.left ?? 0} />
+            }</Show>
             <div class={styles.progressBarInteractiveArea} onMouseDown={startScrubbing} onMouseOut={onMouseOut} onMouseUp={stopScrubbing} onMouseMove={onMouseMove} />
 
             <div class={styles.leftButtonContainer} style={props.leftButtonContainerStyle}>

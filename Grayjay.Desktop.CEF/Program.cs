@@ -5,7 +5,9 @@ using Grayjay.ClientServer.Controllers;
 using Grayjay.ClientServer.Settings;
 using Grayjay.ClientServer.States;
 using Grayjay.Desktop.CEF;
+using Grayjay.Desktop.CEF.LinuxCdm;
 using Grayjay.Engine.Packages;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -25,6 +27,9 @@ namespace Grayjay.Desktop
         private const string PortFileName = "port";   
         private const int StartupTimeoutSeconds = 5;
         private const int NewWindowTimeoutSeconds = 5;
+        private static readonly TimeSpan SandboxedReadyTimeout = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan TimedOutProcessExitDelay = TimeSpan.FromSeconds(6);
+        private static int _widevineRestartDialogShown;
 
         private static bool ShouldCheckAppUpdates()
         {
@@ -148,7 +153,22 @@ namespace Grayjay.Desktop
             return null;
         }
 
-        private static async Task<JustCefProcess> StartCefProcessAsync(string startArgs)
+        // Uses the last occurrence, so the value matches what reaches CEF through ReconstructArgs.
+        private static string? FindWidevineCdmPathArg(string[] args)
+        {
+            const string cdmPathSwitch = "--widevine-cdm-path=";
+            string? cdmPath = null;
+            foreach (var arg in args)
+            {
+                if (arg.StartsWith(cdmPathSwitch, StringComparison.Ordinal))
+                {
+                    cdmPath = arg.Substring(cdmPathSwitch.Length).Trim('"');
+                }
+            }
+            return string.IsNullOrWhiteSpace(cdmPath) ? null : cdmPath;
+        }
+
+        private static async Task<JustCefProcess> StartCefProcessAsync(string startArgs, Action<JustCefProcess>? configure = null, TimeSpan? readyTimeout = null)
         {
             const int maxAttempts = 3;
 
@@ -157,8 +177,9 @@ namespace Grayjay.Desktop
                 var cef = new JustCefProcess();
                 try
                 {
+                    configure?.Invoke(cef);
                     cef.Start(startArgs);
-                    await cef.WaitForReadyAsync();
+                    await WaitForReadyAsync(cef, readyTimeout);
                     return cef;
                 }
                 catch (JustCefStartupException e) when (e.Failure != JustCefStartupFailure.Unknown && attempt < maxAttempts)
@@ -175,43 +196,110 @@ namespace Grayjay.Desktop
             }
         }
 
+        private static async Task<JustCefProcess> StartCefProcessWithSandboxFallbackAsync(string startArgs, bool canFallback, string rootCachePath)
+        {
+            if (!canFallback)
+                return await StartCefProcessAsync(startArgs);
+
+            try
+            {
+                return await StartCefProcessAsync(startArgs, cef => LinuxSandbox.ConfigureProcess(cef, rootCachePath), SandboxedReadyTimeout);
+            }
+            catch (JustCefStartupException e) when (e.Failure == JustCefStartupFailure.Unknown)
+            {
+                Logger.w(nameof(Program), $"JustCef failed to start with the sandbox enabled (exit code {e.ExitCode}), retrying without the sandbox.", e);
+            }
+            catch (TimeoutException e)
+            {
+                Logger.w(nameof(Program), "JustCef did not become ready with the sandbox enabled, retrying without the sandbox.", e);
+                await Task.Delay(TimedOutProcessExitDelay);
+            }
+            catch (Win32Exception e)
+            {
+                Logger.w(nameof(Program), "JustCef could not be launched with the sandbox enabled, retrying without the sandbox.", e);
+            }
+
+            var cef = await StartCefProcessAsync("--no-sandbox " + startArgs);
+            LinuxSandbox.MarkFailed();
+            return cef;
+        }
+
+        private static async Task WaitForReadyAsync(JustCefProcess cef, TimeSpan? timeout)
+        {
+            if (timeout == null)
+            {
+                await cef.WaitForReadyAsync();
+                return;
+            }
+
+            using var cts = new CancellationTokenSource(timeout.Value);
+            try
+            {
+                await cef.WaitForReadyAsync(cts.Token);
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+                throw new TimeoutException($"JustCef did not become ready within {timeout.Value.TotalSeconds} seconds.");
+            }
+        }
+
         private static async Task MonitorWidevineAsync(JustCefProcess cef)
         {
             try
             {
-                bool everRegistered = false;
-
-                for (int i = 0; i < 12; i++)
+                var status = await cef.GetWidevineStatusAsync();
+                StateWidevine.SetStatus(status);
+                switch (status.State)
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(5));
-
-                    var status = await cef.GetWidevineStatusAsync();
-                    everRegistered |= status.Registered;
-
-                    if (!status.Installed)
-                        continue;
-
-                    if (!status.RequiresRestart)
-                    {
+                    case WidevineState.Ready:
                         Logger.i(nameof(Program), $"Widevine CDM {status.Version} is active.");
-                        return;
-                    }
-
-                    Logger.i(nameof(Program), $"Widevine CDM {status.Version} was installed and takes effect after a restart.");
-
-                    await StateWindow.WaitForReadyAsync();
-                    StateUI.Toast("Protected playback", "Restart Grayjay to finish enabling playback of protected content.");
-                    return;
+                        break;
+                    case WidevineState.RestartRequired:
+                        Logger.i(nameof(Program), $"Widevine CDM {status.Version} was installed and takes effect after a restart.");
+                        if (!StateWidevine.IsPlaybackAvailable) await ShowWidevineRestartDialogAsync();
+                        break;
+                    case WidevineState.Unavailable when StateWidevine.IsPlaybackAvailable:
+                        Logger.i(nameof(Program), "Protected playback is provided by the Linux playback helper.");
+                        break;
+                    case WidevineState.Unavailable when status.Reason == WidevineUnavailableReason.NotSupported:
+                        Logger.i(nameof(Program), "Widevine is unavailable on this platform, protected content will not play.");
+                        break;
+                    default:
+                        Logger.i(nameof(Program), $"The Widevine CDM is unavailable ({status.Reason}: {status.Detail}), protected content will not play.");
+                        break;
                 }
-
-                if (everRegistered)
-                    Logger.i(nameof(Program), "The Widevine CDM did not install, protected content will not play.");
-                else
-                    Logger.i(nameof(Program), "Widevine is unavailable on this platform, protected content will not play.");
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch (Exception e)
             {
-                Logger.w(nameof(Program), "Failed to query the Widevine status.", e);
+                Logger.w(nameof(Program), "Failed to get the Widevine status.", e);
+            }
+        }
+
+        // Plugins check DRM support when they load, so a CDM that becomes usable after they loaded needs a restart.
+        private static async Task ShowWidevineRestartDialogAsync()
+        {
+            if (Interlocked.Exchange(ref _widevineRestartDialogShown, 1) == 1)
+                return;
+
+            try
+            {
+                await StateWindow.WaitForReadyAsync();
+                _ = StateUI.Dialog(new StateUI.DialogDescriptor()
+                {
+                    Text = "Restart required for DRM playback",
+                    TextDetails = "The Widevine DRM component was installed but requires an application restart before it can be used.",
+                    Actions = new List<StateUI.DialogAction>()
+                    {
+                        new StateUI.DialogAction("Ok", () => { }, StateUI.ActionStyle.Primary)
+                    }
+                });
+            }
+            catch (Exception e)
+            {
+                Logger.w(nameof(Program), "Failed to show the Widevine restart dialog.", e);
             }
         }
 
@@ -355,6 +443,14 @@ namespace Grayjay.Desktop
         {
             Stopwatch sw = Stopwatch.StartNew();
 
+#if DEBUG
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && WindowsAPI.AllocConsole())
+            {
+                Console.SetOut(new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true });
+                Console.SetError(new StreamWriter(Console.OpenStandardError()) { AutoFlush = true });
+            }
+#endif
+
             if (args.Length > 0 && args[0] == "version")
             {
                 Console.WriteLine(App.Version.ToString());
@@ -368,10 +464,6 @@ namespace Grayjay.Desktop
             double? scaleFactor = args?.FirstOrDefault(a => a.StartsWith("--scale-factor=")) is string s && double.TryParse(s["--scale-factor=".Length..], out var v) ? v : null;
             StateApp.InputSource = args?.FirstOrDefault(a => a.StartsWith("--input-source="))?["--input-source=".Length..];
 
-#if DEBUG
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                WindowsAPI.AllocConsole();
-#endif
             if (isHeadless || isServer)
             {
                 if (disableSecurity)
@@ -497,40 +589,67 @@ namespace Grayjay.Desktop
             }
 
             string cefStartArgs = "";
+            string rootCachePath = Path.Combine(Directories.Base, "cef_cache");
+            bool useSandbox = true;
             if (!isServer)
             {
                 var extraArgs = ReconstructArgs(args);
                 Logger.i(nameof(Program), "Extra args: " + extraArgs);
 
-                string rootCachePath = Path.Combine(Directories.Base, "cef_cache");
                 string rootCacheDirCmd = "--root-cache-path=\"" + rootCachePath + "\" ";
                 Logger.i(nameof(Program), "Root cache path: " + rootCachePath);
 
-                string? systemCdmPath = FindSystemWidevineCdm();
-                if (systemCdmPath != null)
+                // A --widevine-cdm-path from the command line replaces the detected system CDM, so CEF gets one switch.
+                string? cdmPathSwitch = FindWidevineCdmPathArg(args);
+                if (cdmPathSwitch != null)
                 {
-                    Logger.i(nameof(Program), "Found a system Widevine CDM at " + systemCdmPath);
-                    rootCacheDirCmd += "--widevine-cdm-path=\"" + systemCdmPath + "\" ";
+                    Logger.i(nameof(Program), "Using the Widevine CDM path from the command line: " + cdmPathSwitch);
+                }
+                else
+                {
+                    cdmPathSwitch = FindSystemWidevineCdm();
+                    if (cdmPathSwitch != null)
+                    {
+                        Logger.i(nameof(Program), "Found a system Widevine CDM at " + cdmPathSwitch);
+                        rootCacheDirCmd += "--widevine-cdm-path=\"" + cdmPathSwitch + "\" ";
+                    }
                 }
 
+                if (OperatingSystem.IsLinux())
+                    useSandbox = LinuxSandbox.ShouldUse(args);
+                string sandboxArg = useSandbox ? "" : "--no-sandbox ";
+
                 if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
-                    cefStartArgs = "--use-alloy-style --use-native " + rootCacheDirCmd + extraArgs;
+                    cefStartArgs = "--use-alloy-style " + rootCacheDirCmd + extraArgs;
                 else if (Environment.GetEnvironmentVariable("WAYLAND_DISPLAY") != null)
-                    cefStartArgs = "--no-sandbox " + rootCacheDirCmd + extraArgs;
+                    cefStartArgs = sandboxArg + rootCacheDirCmd + extraArgs;
                 else
-                    cefStartArgs = "--use-alloy-style --use-native --no-sandbox " + rootCacheDirCmd + extraArgs;
+                    cefStartArgs = "--use-alloy-style " + sandboxArg + rootCacheDirCmd + extraArgs;
 
                 Logger.i(nameof(Program), "Main: Starting JustCefProcess");
             }
 
             Stopwatch startCefWatch = Stopwatch.StartNew();
-            using var cef = !isServer ? await StartCefProcessAsync(cefStartArgs) : null;
+            using var cef = !isServer ? await StartCefProcessWithSandboxFallbackAsync(cefStartArgs, OperatingSystem.IsLinux() && useSandbox, rootCachePath) : null;
+            await using var linuxCdm = !isServer ? LinuxCdmBridge.Create(Path.Combine(Directories.Base, "playback-components")) : null;
+            StateWidevine.SetLinuxCdmPlaybackAvailable(linuxCdm != null);
             if (cef != null)
             {
                 PackageBrowser.Process = cef;
+                Grayjay.Engine.PluginHttpClient.AuthCookieSource = new CEFAuthCookieSource(cef);
                 Logger.i(nameof(Program), $"Main: Starting JustCefProcess finished ({startCefWatch.ElapsedMilliseconds}ms)");
 
+                // The CDM can become usable before plugins load (Windows first download); only plugins evaluated earlier need a restart.
+                StateWidevine.PlaybackBecameAvailable += () =>
+                {
+                    if (StateWidevine.ClientEvaluatedWithoutPlayback)
+                    {
+                        _ = ShowWidevineRestartDialogAsync();
+                    }
+                };
                 _ = MonitorWidevineAsync(cef);
+                if (OperatingSystem.IsLinux() && !isHeadless)
+                    _ = LinuxSandbox.OfferAppArmorProfileAsync();
             }
             GrayjayServer server = null;
             JustCefWindow ? window = null;
@@ -549,9 +668,12 @@ namespace Grayjay.Desktop
                     iconPath: Utilities.FindFile("grayjay.png"),
                     appId: "com.futo.grayjay.desktop",
                     fullscreen: isFullscreen,
-                    viewsEnabled: true
+                    viewsEnabled: true,
+                    bridgeEnabled: linuxCdm != null,
+                    bridgeRpcHandler: linuxCdm != null ? linuxCdm.HandleAsync : null
                 );
                 await window.SetModifyRequestsAsync(true, false);
+                linuxCdm?.AttachWindow(window, warm: GrayjaySettings.Instance.Playback.WarmupWidevineOnStartup);
                 if (scaleFactor != null && scaleFactor != 1.0)
                 {
                     window.OnFrameLoadEnd += async (frameLoadInfo) =>
@@ -602,7 +724,7 @@ namespace Grayjay.Desktop
 
 
             CancellationTokenSource cancellationTokenSource = new CancellationTokenSource();
-            server = new GrayjayServer((!isServer && cef != null ? new CEFWindowProvider(cef) : null), 
+            server = new GrayjayServer((!isServer && cef != null ? new CEFWindowProvider(cef, linuxCdm) : null),
                 isHeadless, 
                 isServer,
                 !(disableSecurity && (isHeadless || isServer)));

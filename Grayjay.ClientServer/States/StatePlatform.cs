@@ -150,7 +150,7 @@ namespace Grayjay.Desktop.POC.Port.States
                     if (isEnabled)
                     {
                         _enabledClients.Add(newClient);
-                        newClient.Initialize();
+                        InitializeClient(newClient);
                     }
                     _availableClients.Add(newClient);
                 }
@@ -162,6 +162,33 @@ namespace Grayjay.Desktop.POC.Port.States
             });
             OnDevSourceChanged?.Invoke();
             return devId;
+        }
+
+        /// <summary>
+        /// Evaluates the plugin script, noting for the Widevine restart prompt whether DRM was available at that point.
+        /// </summary>
+        internal static void InitializeClient(GrayjayPlugin client)
+        {
+            StateWidevine.NoteClientEvaluating(GetClientScript(client));
+            client.Initialize();
+        }
+
+        private static string? GetClientScript(GrayjayPlugin client)
+        {
+            if (client is DevGrayjayPlugin devClient)
+            {
+                return devClient.DevScript;
+            }
+
+            try
+            {
+                return StatePlugins.GetPluginScript(client.Config.ID);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning(nameof(StatePlatform), $"Could not read the script of [{client.Config.Name}] for the Widevine check: {ex.Message}");
+                return null;
+            }
         }
 
 
@@ -212,7 +239,6 @@ namespace Grayjay.Desktop.POC.Port.States
             {
                 switch (baseClient.ID)
                 {
-                    case "4a78c2ff-c20f-43ac-8f75-34515df1d320":
                     case "cf8ea74d-ad9b-489e-a083-539b6aa8648c":
                         return new LiveChatWindowDescriptor("This plugin's livechat is currently not yet supported on Desktop.");
                     default:
@@ -420,6 +446,13 @@ namespace Grayjay.Desktop.POC.Port.States
             if (url == null)
                 throw new ArgumentException($"No plugin to search channel [{url}]");
             return client.FromPool(_channelClientPool).SearchChannelContents(url, query);
+        }
+        public static IPager<PlatformContent> GetChannelPlaylists(string url)
+        {
+            var client = GetChannelClientOrNull(url);
+            if (client == null)
+                throw new ArgumentException($"No plugin to load channel playlists [{url}]");
+            return client.FromPool(_channelClientPool).getChannelPlaylists(url) ?? new EmptyPager<PlatformContent>();
         }
         public static IPager<PlatformContent> GetChannelContent(GrayjayPlugin client, string url = null, string type = null, string order = null)
         {
@@ -831,8 +864,6 @@ namespace Grayjay.Desktop.POC.Port.States
                 await ReEnableClientWithData(id, reloadRequiredException.ReloadData, afterReload);
             else
                 await ReEnableClient(id, afterReload);
-            if (afterReload != null)
-                afterReload();
         }
 
         public static Task SelectClients(Action<string, Exception> onEx, params string[] ids)
@@ -856,7 +887,7 @@ namespace Grayjay.Desktop.POC.Port.States
                                 bool isNew = false;
                                 if (removed.RemoveAll(it => it == client) == 0)
                                 {
-                                    client.Initialize();
+                                    InitializeClient(client);
                                     isNew = true;
                                 }
 
@@ -938,7 +969,7 @@ namespace Grayjay.Desktop.POC.Port.States
                             try
                             {
                                 bool isNew = false;
-                                client.Initialize();
+                                InitializeClient(client);
 
                                 _enabledClients.Add(client);
                                 if (isNew)

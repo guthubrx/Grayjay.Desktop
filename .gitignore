@@ -405,3 +405,11 @@ Grayjay_Steam.zip
 # macOS + agent scratch
 .DS_Store
 .agent/
+/Grayjay.Desktop.CEF/*.app/
+/Grayjay.Desktop.CEF/Grayjay.Desktop-*.zip
+/Grayjay.Desktop.CEF/__MACOSX/
+/Grayjay.Desktop.CEF/log.txt
+/Grayjay.Desktop.CEF/logs.txt
+/Grayjay.Desktop.CEF/output.txt
+
+/Grayjay.ClientServer/wwwroot/web/assets/

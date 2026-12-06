@@ -24,7 +24,7 @@ import ic_close from '../../../assets/icons/icon24_close.svg';
 import store from '../../../assets/icons/icon24_store.svg';
 import more from '../../../assets/icons/icon_button_more.svg';
 import donate from '../../../assets/icons/icon24_donate.svg';
-import VideoPlayerView, { VideoPlayerViewHandle } from "../../player/VideoPlayerView";
+import VideoPlayerView, { PlaybackErrorKind, VideoPlayerViewHandle } from "../../player/VideoPlayerView";
 import { VideoContextValue, VideoMode, VideoState, useVideo, type VideoQueueItemMeta } from "../../../contexts/VideoProvider";
 import ScrollContainer from "../../containers/ScrollContainer";
 import VirtualFlexibleArrayList from "../../containers/VirtualFlexibleArrayList";
@@ -34,8 +34,9 @@ import IconButton from "../../buttons/IconButton";
 import TransparentIconButton from "../../buttons/TransparentIconButton";
 import CustomButton from "../../buttons/CustomButton";
 import CommentView from "../../CommentView";
-import { createResourceDefault, getBestThumbnail, preventDragDrop, proxyImage, sanitzeHtml, toHumanNowDiffString, toHumanNowDiffStringMinDay, toHumanNumber, formatAudioSourceName, getDefaultPlaybackSpeed, formatDuration } from "../../../utility";
+import { createResourceDefault, getBestThumbnail, preventDragDrop, proxyImage, sanitzeHtml, toHumanNowDiffString, toHumanNowDiffStringMinDay, toHumanNumber, formatAudioSourceName, getDefaultPlaybackSpeed, formatDuration, getPrimaryAudioLanguage, getPreferOriginalAudio } from "../../../utility";
 import { DetailsBackend, ISourceDirectDescriptor } from "../../../backend/DetailsBackend";
+import { IPlatformVideoDetails } from "../../../backend/models/contentDetails/IPlatformVideoDetails";
 import { useNavigate, useSearchParams } from "@solidjs/router";
 import SubscribeButton from "../../buttons/SubscribeButton";
 import SettingsMenu, { Menu, MenuItem, IMenuItemGroup, IMenuItemOption, MenuItemButton, IMenuFilter, MenuSeperator } from "../../menus/Overlays/SettingsMenu";
@@ -116,6 +117,9 @@ import { smartDiscoveryPlan, smartDiscoveryQuery, smartDiscoveryVideos } from ".
 import { smartTvSettingsFromObject } from "../../../utils/smartTvSettings";
 import { formatTranscriptForClipboard } from "../../../utils/transcriptClipboard";
 import { smartVideoMenuItems } from "../../content/SmartVideoActions";
+import { UmpFormatInfo } from "../../player/UmpPlayer/UmpPlayer";
+import { DashAudioTrack, DashTrackSelection, DashVideoRepresentation, formatAudioTrackName, primarySubtag } from "../../player/VideoPlayerView/dashTracks";
+import { CastingBackend } from "../../../backend/CastingBackend";
 
 const SCOPE_ID = "video-detail-view";
 const SMART_TV_INTRO_MODES = ['hidden', 'sticky', 'timed'] as const;
@@ -151,6 +155,7 @@ export interface SourceSelected {
     thumbnailUrl: string;
     isLive: boolean;
     shouldResume?: boolean;
+    playWhenReady?: boolean;
     time?: Duration;
 }
 
@@ -259,6 +264,10 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
     const [playerPosition$, setPlayerPosition] = createSignal<number>(0);
     const [nextUpCancelled$, setNextUpCancelled] = createSignal<boolean>(false);
     const [smartTvIntroVisible$, setSmartTvIntroVisible] = createSignal(false);
+    let licenseConflictReloaded = false;
+    let attestationReloaded = false;
+    let freshClientForUrl: string | undefined;
+    let preserveUmpSelection = false;
     const video = props.videoContext ?? useVideo();
     const focus = useFocus()!;
     const casting = useCasting()!;
@@ -335,9 +344,16 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
             return undefined;
         }
 
+        const freshClient = freshClientForUrl === url;
+        if (freshClient) freshClientForUrl = undefined;
+        const preloaded = freshClient ? undefined : video?.actions.takePreloadedVideoLoad(url);
         try {
             return await UIOverlay.catchDialogExceptions(async ()=>{
-                const result = (!url) ? null : (await DetailsBackend.videoLoad(url));
+                const result = preloaded ?? await DetailsBackend.videoLoad(url, undefined, freshClient);
+                if (result.superseded) {
+                    // A newer load or a close owns the view now.
+                    return undefined;
+                }
                 if (untrack(currentVideoUrl$) === url) {
                     setVideoLocal(result?.local);
                     setPreparedSource(result?.source);
@@ -358,6 +374,14 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
             throw error;
         }
     });
+
+    createEffect(on(() => video?.reopenCount(), () => {
+        if (!untrack(() => video?.startTime())) {
+            // Source URLs can change on reload (UMP), so resume like reloadMedia does.
+            video?.actions.setStartTime(position);
+        }
+        videoLoadedResource.refetch();
+    }, { defer: true }));
 
     const [commentsPager$] = createResource<Pager<RefItem<ISerializedComment>>>(() => videoLoaded$(), async (videoLoaded: any) => (!videoLoaded) ? undefined : await DetailsBackend.commentsPager());
     const [videoChapters$, videoChaptersResource] = createResourceDefault(()=> currentVideo$()?.url, async (url)=>{
@@ -505,8 +529,80 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
     createEffect(on(() => currentVideo$()?.url, () => {
         setTranslatedSubtitleEnabled(false);
     }, { defer: true }));
+    const [fallbackSources$, setFallbackSources] = createSignal<IPlatformVideoDetails["video"]>();
+    createEffect(on(videoLoaded$, () => setFallbackSources(undefined)));
     const [videoQuality$, setVideoQuality] = createSignal<number>(-1);
     const [playerQuality$, setPlayerQuality] = createSignal<number>(-1);
+    const [umpVideoFormats$, setUmpVideoFormats] = createSignal<UmpFormatInfo[]>([]);
+    const [umpAudioFormats$, setUmpAudioFormats] = createSignal<UmpFormatInfo[]>([]);
+    const [umpVideoKey$, setUmpVideoKey] = createSignal<string>();
+    const [umpAudioKey$, setUmpAudioKey] = createSignal<string>();
+    const [umpActiveVideo$, setUmpActiveVideo] = createSignal<UmpFormatInfo>();
+    const [umpActiveAudio$, setUmpActiveAudio] = createSignal<UmpFormatInfo>();
+    const isCastingUmp$ = createMemo(() => !!casting.activeDevice.device() && !videoSource$()?.videoIsLocal
+        && videoSources$()[videoSource$()?.video ?? -1]?.container == "application/vnd.yt-ump");
+    const [umpCastQualities$, { refetch: refetchUmpCastQualities }] = createResource(isCastingUmp$, async (isCasting) => {
+        if (!isCasting) return undefined;
+        try {
+            return await CastingBackend.umpCastQualities();
+        } catch {
+            return undefined;
+        }
+    });
+    const selectUmpCastQuality = async (height: number) => {
+        try {
+            await CastingBackend.setUmpCastQuality(height);
+        } catch (e) {
+            console.error("Failed to change cast quality", e);
+        }
+        refetchUmpCastQualities();
+    };
+    // The tracks and selection the player resolved for the current Period, kept apart from the user's choices below.
+    const [dashTracks$, setDashTracks] = createSignal<DashTrackSelection>({ representations: [], audioTracks: [] });
+    const [dashVideoRepresentationId$, setDashVideoRepresentationId] = createSignal<string>();
+    const [dashAudioTrackKey$, setDashAudioTrackKey] = createSignal<string>();
+    const [dashActiveRepresentationId$, setDashActiveRepresentationId] = createSignal<string>();
+    const [preferredAudioLanguage$, setPreferredAudioLanguage] = createSignal<string | null>(null);
+    const [preferOriginalAudio$, setPreferOriginalAudio] = createSignal<boolean>(true);
+    const isCasting$ = createMemo(() => !!casting.activeDevice.device());
+    const formatDashRepresentationName = (representation?: DashVideoRepresentation) => {
+        if (!representation) {
+            return "";
+        }
+        const sharesHeight = dashTracks$().representations.filter(x => x.height == representation.height).length > 1;
+        return sharesHeight ? `${representation.height}p ${Math.round(representation.bandwidth / 1000)} kbps` : `${representation.height}p`;
+    };
+    const formatDashAudioTrackName = (track?: DashAudioTrack) => track ? formatAudioTrackName(track) : "";
+    const isPreferredAudioLanguage = (language: string) => primarySubtag(language) == primarySubtag(preferredAudioLanguage$() ?? navigator.language);
+    // A memo, so a subtitle or audio change that keeps the same video source does not clear the track menus.
+    const videoSourceKey$ = createMemo(() => `${videoSource$()?.url}|${videoSource$()?.video}|${videoSource$()?.videoIsLocal}`);
+    createEffect(on(videoSourceKey$, () => {
+        setUmpVideoFormats([]);
+        setUmpAudioFormats([]);
+        if (!preserveUmpSelection) {
+            setUmpVideoKey(undefined);
+            setUmpAudioKey(undefined);
+        } else if (videoSource$()?.url) preserveUmpSelection = false;
+        setUmpActiveVideo(undefined);
+        setUmpActiveAudio(undefined);
+        setDashTracks({ representations: [], audioTracks: [] });
+        setDashVideoRepresentationId(undefined);
+        setDashAudioTrackKey(undefined);
+        setDashActiveRepresentationId(undefined);
+    }, { defer: true }));
+
+    // Read for every opened video, so a changed Primary Language applies without remounting this view.
+    createEffect(on(currentVideoUrl$, async () => {
+        try {
+            const [primaryAudioLanguage, preferOriginalAudio] = await Promise.all([getPrimaryAudioLanguage(), getPreferOriginalAudio()]);
+            batch(() => {
+                setPreferredAudioLanguage(primaryAudioLanguage);
+                setPreferOriginalAudio(preferOriginalAudio);
+            });
+        } catch (e) {
+            console.warn("Failed to read the audio language settings", e);
+        }
+    }));
 
     createEffect(on(currentVideoUrl$, (url) => {
         console.info("Reset error counter because video source changed", { url, errorCounter });
@@ -514,6 +610,14 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
         transitionStartedAt = performance.now();
         setPreparedSource(undefined);
         setVideoLoadPrefetched(false);
+        licenseConflictReloaded = false;
+        attestationReloaded = false;
+        freshClientForUrl = undefined;
+        preserveUmpSelection = false;
+        setUmpVideoKey(undefined);
+        setUmpAudioKey(undefined);
+        // A reload resumes at this position, so it must not carry over from the previous video.
+        position = undefined;
     }));
 
     const [videoSourceQualities$] = createResource<any | undefined>(()=> videoSource$()?.video && !videoSource$()?.videoIsLocal, async () => {
@@ -542,11 +646,60 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
         return videoLocal$()?.subtitleSources as any[] ?? [];
     });
     const videoSources$ = createMemo(() => {
-        return videoLoaded$()?.video?.videoSources as any[] ?? [];
+        return (fallbackSources$() ?? videoLoaded$()?.video)?.videoSources as any[] ?? [];
     });
     const audioSources$ = createMemo(() => {
-        return videoLoaded$()?.video?.audioSources as any[] ?? [];
+        return (fallbackSources$() ?? videoLoaded$()?.video)?.audioSources as any[] ?? [];
     });
+    const SUBTITLE_LANGUAGE_KEY = "subtitleLanguage";
+    const getPreferredSubtitleLanguage = (): string | undefined => {
+        try {
+            return localStorage.getItem(SUBTITLE_LANGUAGE_KEY) || undefined;
+        } catch {
+            return undefined;
+        }
+    };
+    const setPreferredSubtitleLanguage = (language?: string) => {
+        if (!language)
+            return;
+        try {
+            localStorage.setItem(SUBTITLE_LANGUAGE_KEY, language);
+        } catch { }
+    };
+    const selectBestSubtitleIndex = (sources: any[], preferredLanguage?: string): number => {
+        const normalize = (tag: string) => tag.trim().replace(/_/g, "-").toLowerCase();
+        const primary = (tag: string) => tag.split("-")[0];
+        const hasRegion = (tag: string) => tag.split("-").slice(1).some(x => /^([a-z]{2}|\d{3})$/.test(x));
+        const bestFor = (language: string) => {
+            const pref = normalize(language);
+            const prefPrimary = primary(pref);
+            let best = -1;
+            let bestKey: [number, number, string] | undefined;
+            sources.forEach((source, index) => {
+                if (!source?.language)
+                    return;
+                const tag = normalize(source.language);
+                const score = tag === pref ? 0 : primary(tag) === prefPrimary ? (hasRegion(tag) ? 2 : 1) : 3;
+                if (score >= 3)
+                    return;
+                const key: [number, number, string] = [score, (source.name ?? "").length, tag];
+                if (!bestKey || key[0] < bestKey[0] || (key[0] === bestKey[0] && (key[1] < bestKey[1] || (key[1] === bestKey[1] && key[2] < bestKey[2])))) {
+                    bestKey = key;
+                    best = index;
+                }
+            });
+            return best;
+        };
+        for (const language of [preferredLanguage, navigator.language, "en"]) {
+            if (!language)
+                continue;
+            const index = bestFor(language);
+            if (index >= 0)
+                return index;
+        }
+        return sources.length > 0 ? 0 : -1;
+    };
+
     const subtitleSources$ = createMemo(() => {
         const subs = videoLoaded$()?.subtitles;
         console.info("subtitle sources", subs);
@@ -570,22 +723,14 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
         const index = video?.index();
         const queue = video?.queue();
         const repeat = video?.repeat();
-        const shuffle = video?.shuffle();
 
-        console.info("previous video index", { currentIndex: index, queue, repeat, shuffle });
+        console.info("previous video index", { currentIndex: index, queue, repeat });
 
         if (index === undefined || !queue || queue.length === 0) {
             return undefined;
         }
 
-        if (shuffle) {
-            if (repeat) {
-                return Math.floor(Math.random() * (queue.length - 1));
-            } else {
-                // TODO: Don't repeat if repeat not enabled, track played
-                return Math.floor(Math.random() * (queue.length - 1));
-            }
-        } else if (index - 1 < 0) {
+        if (index - 1 < 0) {
             if (repeat) {
                 return queue.length - 1;
             } else {
@@ -600,22 +745,14 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
         const index = video?.index();
         const queue = video?.queue();
         const repeat = video?.repeat();
-        const shuffle = video?.shuffle();
 
-        console.info("next video index", {currentIndex: index, queue, repeat, shuffle});
+        console.info("next video index", {currentIndex: index, queue, repeat});
 
         if (index === undefined || !queue || queue.length === 0) {
             return undefined;
         }
 
-        if (shuffle) {
-            if (repeat) {
-                return Math.floor(Math.random() * (queue.length - 1));
-            } else {
-                //TODO: Don't repeat if repeat not enabled, track played
-                return Math.floor(Math.random() * (queue.length - 1));
-            }
-        } else if (index + 1 >= queue.length) {
+        if (index + 1 >= queue.length) {
             if (repeat) {
                 return 0;
             } else {
@@ -733,8 +870,6 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
             return;
         }
 
-        /*TODO: Track played if shuffle enabled but repeat is not*/
-
         const currentVideo = videoLoaded$();
         const nextIndex = nextVideoIndex();
         if (nextIndex !== undefined) {
@@ -751,30 +886,93 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
         }
     };
 
-    const handleError = (error: string, fatal: boolean) => {
-        console.info("Error occurred", { fatal, error });
+    const handleError = (error: string, fatal: boolean, kind: PlaybackErrorKind, reloadable?: boolean) => {
+        console.info("Error occurred", { fatal, error, kind, reloadable });
 
         if (!fatal) {
             return;
         }
 
+        // The load releases the old video's play token first, so its player can fail after the user moved on.
+        if (DetailsBackend.isNewestVideoLoadPending()) {
+            console.info("Ignoring a playback error while another video loads", { error, kind });
+            return;
+        }
+        const erroredSource = videoSource$();
+
         errorCounter++;
         console.info("Error counter", { errorCounter });
 
         const reloadMedia = () => {
-            video?.actions.setStartTime(position);
+            if (kind === "ump-attestation") {
+                freshClientForUrl = currentVideoUrl$();
+                preserveUmpSelection = true;
+            }
+            const resumePosition = kind === "ump-attestation" ? videoPlayerViewHandle$()?.getPosition() ?? position : position;
+            video?.actions.setStartTime(resumePosition);
             videoLoadedResource.mutate(undefined);
             videoLoadedResource.refetch();
         };
 
+        if (kind === "ump-attestation") {
+            if (!attestationReloaded) {
+                attestationReloaded = true;
+                reloadMedia();
+                return;
+            }
+        } else if (reloadable && kind === "drm-license") {
+            // Once per video: errorCounter resets when the unencrypted lead plays, so a lasting 409 would loop.
+            if (!licenseConflictReloaded) {
+                licenseConflictReloaded = true;
+                console.info("License URL is stale, reloading automatically", { error });
+                reloadMedia();
+                return;
+            }
+        } else if (reloadable && errorCounter < 2) {
+            console.info("UMP stream expired, reloading automatically", { error });
+            reloadMedia();
+            return;
+        }
+
         const nvi = nextVideoIndex();
-        if (nvi === undefined) {
-            console.error("Playback error: " + error, { errorCounter });
+        const isDrmError = kind === "drm-license" || kind === "drm" || kind === "drm-unsupported";
+        const stopAndAsk = nvi === undefined || isDrmError || kind === "ump-attestation";
+        if (stopAndAsk) {
+            console.error("Playback error: " + error, { errorCounter, kind });
             exitFullscreen();
+            if (kind === "drm-unsupported") {
+                // The desktop app gets the CDM later through its updater; a browser without EME never will.
+                const isDesktopApp = !!window.customElements?.get('justcef-view');
+                const exception = new ExceptionModel({
+                    type: "DrmUnavailable",
+                    title: "DRM playback not available",
+                    message: isDesktopApp
+                        ? "This source requires Widevine DRM, which is not installed or still downloading. Try again in a moment."
+                        : "This browser cannot play protected content. Enable DRM/EME in the browser settings or use a browser with Widevine.",
+                    code: "",
+                    canRetry: isDesktopApp
+                });
+                setTimeout(() => {
+                    if (videoSource$() !== erroredSource) {
+                        return;
+                    }
+                    UIOverlay.overlayError(exception, isDesktopApp ? { retry: () => reloadMedia() } : undefined);
+                }, 0);
+                return;
+            }
+            let message = "An error occurred while playing the video, do you want to reload?";
+            if (kind === "drm-license") {
+                message = "The license server refused playback. Reload to try again?";
+            } else if (kind === "drm") {
+                message = "DRM playback failed. Reload to try again?";
+            }
             setTimeout(() => {
+                if (videoSource$() !== erroredSource) {
+                    return;
+                }
                 UIOverlay.overlayConfirm(
                     { yes: () => reloadMedia() },
-                    "An error occurred while playing the video, do you want to reload?"
+                    message
                 );
             }, 0);
         } else {
@@ -805,16 +1003,33 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
         }
     });
 
+    // An open by URL releases this video's play token when its load begins, so only a new load may play it again.
+    let releasedVideo: IPlatformVideoDetails | undefined;
+    createEffect(on(() => video?.urlOpenCount(), () => {
+        releasedVideo = videoLoaded$();
+        if (videoSource$()) {
+            video?.actions.setStartTime(position);
+            setVideoSource();
+        }
+    }, { defer: true }));
+
     createEffect(async () => {
         const videoObj = videoLoaded$();
         if (!videoLoadedIsValid$()) {
             setVideoSource();
             return;
         }
+        if (videoLoaded$.loading) {
+            // Retained details are stale while a reload of the same video is pending.
+            return;
+        }
 
         console.info("set source", { videoObj });
         if (!videoObj || !videoObj.video)
             return;
+
+        const isStale = () => videoLoaded$() !== videoObj || !videoLoadedIsValid$() || videoObj === releasedVideo;
+        if (isStale()) return;
 
         const preparedSource = preparedSource$();
         if (preparedSource) {
@@ -834,10 +1049,17 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
             });
             return;
         }
-
         let tryFetchSourceAuto = async ()=>{
             await UIOverlay.catchDialogExceptions(async ()=>{
-                    let sourceAuto = await DetailsBackend.sourceAuto(videoObj?.url)
+                    if (isStale()) return;
+                    let sourceAuto;
+                    try {
+                        sourceAuto = await DetailsBackend.sourceAuto(videoObj.url);
+                    } catch (error) {
+                        if (isStale()) return;
+                        throw error;
+                    }
+                    if (isStale()) return;
                     console.info("source auto", sourceAuto);
                     setVideoSource({
                         url: videoObj?.url,
@@ -898,6 +1120,10 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
     }
 
     const handlePositionChanged = (p: Duration) => {
+        // The player reports 0 when its source is cleared; a reload must still resume where the video was.
+        if (!videoSource$()) {
+            return;
+        }
         position = p;
         setPlayerPosition(p.as("seconds"));
         if (!isScrubbing)
@@ -1120,10 +1346,16 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
     });
     const hasRemoteLiveChat$ = createMemo(() => {
         const descriptor = liveChatWindow$();
-        return liveChatWindowEnabled$() === true && videoLoaded$()?.isLive === true && !liveChatWindow$.loading && videoLoadedIsValid$() && !!descriptor?.url && /^https?:\/\//i.test(descriptor.url) && !descriptor.error;
+        const liveChatViewAvailable = !!window.customElements?.get('justcef-view');
+        return liveChatWindowEnabled$() === true && liveChatViewAvailable && videoLoaded$()?.isLive === true && !liveChatWindow$.loading && videoLoadedIsValid$() && !!descriptor?.url && /^https?:\/\//i.test(descriptor.url) && !descriptor.error;
     });
     const shouldShowNativeChat$ = createMemo(() => {
-        return liveChatWindowEnabled$() === false;
+        const liveChatWindowEnabled = liveChatWindowEnabled$();
+        if (liveChatWindowEnabled === false) {
+            return true;
+        }
+        // Fall back to native chat when the plugin provides no usable chat window or the view is unavailable. (eg: headless mode)
+        return liveChatWindowEnabled === true && !liveChatWindow$.loading && !hasRemoteLiveChat$();
     });
     const shouldHideSideBar = createMemo(() => {
         const sideBarVisible = verticalQueueVisible$() || hasLiveChat$() || verticalRecommendationsVisible$() || verticalContinueWatchingVisible$();
@@ -1153,12 +1385,7 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
         return { width, height };
     });
 
-    const theatrePinned = createMemo(() => video?.theatrePinned() && focus?.isControllerMode() === true);
-    createEffect(on(() => focus.isControllerMode(), (src) => {
-        if (src === true && video?.theatrePinned?.()) {
-            video?.actions?.setTheatrePinned(false);
-        }
-    }));
+    const theatrePinned = createMemo(() => video?.theatrePinned() && !focus.isControllerMode());
     const minimumMaximumHeight = createMemo(() => {
         var newMinimumMaximum;
         if (mode() === VideoMode.Theatre) {
@@ -1317,8 +1544,11 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
     let lastHideSettingsTime = (new Date()).getTime();
     function onShowSettings() {
         console.log("hideDiff", ((new Date()).getTime() - lastHideSettingsTime))
-        if(((new Date()).getTime() - lastHideSettingsTime) > 500)
+        if(((new Date()).getTime() - lastHideSettingsTime) > 500) {
+            if (isCastingUmp$())
+                refetchUmpCastQualities();
             setShowSettings(true);
+        }
     }
     function onHideSettings() {
         if(showSettings$()) {
@@ -1625,7 +1855,7 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
                                     const originalSource = videoSource$();
                                     setVideoSource({
                                         url: videoObj?.url,
-                                        video: videoObj?.video.videoSources.indexOf(x),
+                                        video: videoSources$().indexOf(x),
                                         videoIsLocal: false,
                                         audio: originalSource?.audio,
                                         audioIsLocal: originalSource?.audioIsLocal,
@@ -1671,6 +1901,123 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
                         })))
                     }
                 } : undefined,
+                (isCastingUmp$() && (umpCastQualities$()?.options?.length ?? 0) > 0) ? {
+                    key: "Cast Quality (" + umpCastQualities$()!.options.length + ")",
+                    value: umpCastQualities$()!.selectedHeight > 0
+                        ? `${umpCastQualities$()!.selectedHeight}p`
+                        : (umpCastQualities$()!.activeLabel ? `Auto (${umpCastQualities$()!.activeLabel})` : "Auto"),
+                    type: "group",
+                    subMenu: {
+                        title: "Cast qualities",
+                        items: [{
+                            name: "Auto",
+                            value: "Auto",
+                            type: "option",
+                            onSelected: () => selectUmpCastQuality(-1),
+                            isSelected: umpCastQualities$()!.selectedHeight <= 0
+                        } as IMenuItemOption].concat(umpCastQualities$()!.options.map((x: { height: number, width: number, label: string, codecName: string }) => ({
+                            name: `${x.label} ${x.codecName}`.trim(),
+                            value: x.width + "x" + x.height,
+                            type: "option",
+                            onSelected: () => selectUmpCastQuality(x.height),
+                            isSelected: umpCastQualities$()!.selectedHeight == x.height
+                        } as IMenuItemOption)))
+                    }
+                } as IMenuItemGroup : undefined,
+                (!isCastingUmp$() && umpVideoFormats$().length > 0) ? {
+                    key: "Video Quality (" + umpVideoFormats$().length + ")",
+                    value: umpVideoKey$()
+                        ? (umpVideoFormats$().find(x => x.key == umpVideoKey$())?.label ?? "")
+                        : (umpActiveVideo$() ? `Auto (${umpActiveVideo$()!.label})` : "Auto"),
+                    type: "group",
+                    subMenu: {
+                        title: "Stream qualities",
+                        items: [{
+                            name: "Auto",
+                            value: "Auto",
+                            type: "option",
+                            onSelected: () => setUmpVideoKey(undefined),
+                            isSelected: !umpVideoKey$()
+                        } as IMenuItemOption].concat(umpVideoFormats$().map(x => ({
+                            name: `${x.label} ${x.codecName}`.trim(),
+                            value: x.width + "x" + x.height,
+                            type: "option",
+                            onSelected: () => setUmpVideoKey(x.key),
+                            isSelected: umpVideoKey$() == x.key
+                        } as IMenuItemOption)))
+                    }
+                } as IMenuItemGroup : undefined,
+                (!isCastingUmp$() && umpAudioFormats$().length > 0) ? {
+                    key: "Audio Tracks (" + umpAudioFormats$().length + ")",
+                    value: umpAudioKey$()
+                        ? (umpAudioFormats$().find(x => x.key == umpAudioKey$())?.label ?? "")
+                        : (umpActiveAudio$() ? `Auto (${umpActiveAudio$()!.label})` : "Auto"),
+                    type: "group",
+                    subMenu: {
+                        title: "Audio tracks",
+                        items: [{
+                            name: "Auto",
+                            value: "Auto",
+                            type: "option",
+                            onSelected: () => setUmpAudioKey(undefined),
+                            isSelected: !umpAudioKey$()
+                        } as IMenuItemOption].concat([...umpAudioFormats$()].sort((a, b) =>
+                            Number(b.original) - Number(a.original)
+                            || (a.languageName ?? a.language ?? "").localeCompare(b.languageName ?? b.language ?? "")
+                            || Number(a.isDrc) - Number(b.isDrc)
+                            || b.bitrate - a.bitrate
+                        ).map(x => ({
+                            name: `${x.label} ${x.codecName}`.trim(),
+                            value: x.key,
+                            type: "option",
+                            onSelected: () => setUmpAudioKey(x.key),
+                            isSelected: umpAudioKey$() == x.key
+                        } as IMenuItemOption)))
+                    }
+                } as IMenuItemGroup : undefined,
+                (!isCasting$() && dashTracks$().representations.length > 1) ? {
+                    key: "Video Quality (" + dashTracks$().representations.length + ")",
+                    value: dashTracks$().representationId
+                        ? formatDashRepresentationName(dashTracks$().representations.find(x => x.id == dashTracks$().representationId))
+                        : (dashActiveRepresentationId$() ? `Auto (${formatDashRepresentationName(dashTracks$().representations.find(x => x.id == dashActiveRepresentationId$()))})` : "Auto"),
+                    type: "group",
+                    subMenu: {
+                        title: "Stream qualities",
+                        items: [{
+                            name: "Auto",
+                            value: "Auto",
+                            type: "option",
+                            onSelected: () => setDashVideoRepresentationId(undefined),
+                            isSelected: !dashTracks$().representationId
+                        } as IMenuItemOption].concat([...dashTracks$().representations].sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth).map(x => ({
+                            name: formatDashRepresentationName(x),
+                            value: x.width + "x" + x.height,
+                            type: "option",
+                            onSelected: () => setDashVideoRepresentationId(x.id),
+                            isSelected: dashTracks$().representationId == x.id
+                        } as IMenuItemOption)))
+                    }
+                } as IMenuItemGroup : undefined,
+                (!isCasting$() && dashTracks$().audioTracks.length > 1) ? {
+                    key: "Audio Tracks (" + dashTracks$().audioTracks.length + ")",
+                    value: formatDashAudioTrackName(dashTracks$().audioTracks.find(x => x.key == dashTracks$().audioTrackKey)),
+                    type: "group",
+                    subMenu: {
+                        title: "Audio tracks",
+                        items: [...dashTracks$().audioTracks].sort((a, b) =>
+                            Number(isPreferredAudioLanguage(b.language)) - Number(isPreferredAudioLanguage(a.language))
+                            || formatAudioTrackName(a).localeCompare(formatAudioTrackName(b))
+                            || Number(a.isVariant) - Number(b.isVariant)
+                            || b.maxBandwidth - a.maxBandwidth
+                        ).map(x => ({
+                            name: formatAudioTrackName(x),
+                            value: x.key,
+                            type: "option",
+                            onSelected: () => setDashAudioTrackKey(x.key),
+                            isSelected: dashTracks$().audioTrackKey == x.key
+                        } as IMenuItemOption))
+                    }
+                } as IMenuItemGroup : undefined,
                 (audioSources$() && audioSources$().length > 0 && videoSource$()) ? {
                     key: "Audio Sources (" + (audioSources$().length) + ")",
                     value: (videoSource$() && !videoSource$()?.audioIsLocal) ? audioSources$()[videoSource$()!.audio]?.name : undefined,
@@ -1689,7 +2036,7 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
                                         url: videoObj?.url,
                                         video: originalSource?.video,
                                         videoIsLocal: originalSource?.videoIsLocal,
-                                        audio: videoObj?.video.audioSources.indexOf(x),
+                                        audio: audioSources$().indexOf(x),
                                         audioIsLocal: false,
                                         subtitle: originalSource?.subtitle,
                                         subtitleIsLocal: originalSource?.subtitleIsLocal,
@@ -1746,6 +2093,7 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
                                         setTranslatedSubtitleEnabled(false);
                                         const videoObj = videoLoaded$();
                                         const originalSource = videoSource$();
+                                        setPreferredSubtitleLanguage(x?.language);
                                         setVideoSource({
                                             url: videoObj?.url,
                                             video: originalSource?.video,
@@ -2442,7 +2790,8 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
 
                                 let subtitleIndexToSet = -1;
                                 if (originalSource.subtitle === -1) {
-                                    subtitleIndexToSet = 0; //TODO: Select best?
+                                    subtitleIndexToSet = selectBestSubtitleIndex(subtitleSources, getPreferredSubtitleLanguage());
+                                    setPreferredSubtitleLanguage(subtitleSources[subtitleIndexToSet]?.language);
                                 }
                                                                       
                                 setVideoSource({
@@ -2463,6 +2812,17 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
                             onReady={setVideoPlayerViewHandle}
                             sourceQuality={videoQuality$()}
                             onPlayerQualityChanged={(number)=>{setPlayerQuality(number)}}
+                            umpVideoKey={umpVideoKey$()}
+                            umpAudioKey={umpAudioKey$()}
+                            onUmpInitialVideoFormat={(format) => setUmpVideoKey(format.key)}
+                            onUmpFormats={(video, audio) => { setUmpVideoFormats(video); setUmpAudioFormats(audio); }}
+                            onUmpActiveFormat={(role, format) => role == "video" ? setUmpActiveVideo(format) : setUmpActiveAudio(format)}
+                            dashVideoRepresentationId={dashVideoRepresentationId$()}
+                            dashAudioTrackKey={dashAudioTrackKey$()}
+                            preferredAudioLanguage={preferredAudioLanguage$()}
+                            preferOriginalAudio={preferOriginalAudio$()}
+                            onDashTracks={(tracks) => setDashTracks(tracks)}
+                            onDashActiveRepresentation={(representationId) => setDashActiveRepresentationId(representationId)}
                             onSettingsDialog={(ev) => onShowSettings()} 
                             lockOverlay={showSettings$() || showVideoContextMenu$()}
                             volume={video?.volume()}
@@ -2471,6 +2831,12 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
                             onFullscreenChange={handleFullscreenChange}
                             onEnded={handleEnded}
                             onError={handleError}
+                            onFallbackSource={(sources, source) => batch(() => {
+                                setDashAudioTrackKey(undefined);
+                                setUmpAudioKey(undefined);
+                                setFallbackSources(sources);
+                                setVideoSource(source);
+                            })}
                             onPreviousVideo={() => {
                                 const currentIndex = video?.index();
                                 if (currentIndex === undefined) {
@@ -2933,20 +3299,8 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
                                         video?.actions?.setShuffle(!video?.shuffle());
                                     }} onRepeatClick={() => {
                                         video?.actions?.setRepeat(!video?.repeat());
-                                    }} onIndexMoved={(index1, index2) => {
-                                        if (video?.index() === index1)
-                                            video?.actions.setIndex(index2);
-                                        else if (video?.index() === index2)
-                                            video?.actions.setIndex(index1);
-                                    }} onVideoRemoved={(index) => {
-                                        const v = video;
-                                        const i = v?.index();
-                                        const q = v?.queue();
-                                        if (!v || i === undefined || !q) {
-                                            return;
-                                        }
-
-                                        video?.actions.setQueue(i > index ? i - 1 : i, q.slice(0, index).concat(q.slice(index + 1)), video?.repeat(), video?.shuffle());
+                                    }} onSwap={(index1, index2) => video?.actions.swapInQueue(index1, index2)} onVideoRemoved={(index) => {
+                                        video?.actions.removeFromQueue(index);
                                     }} />
                             </Show>
 
@@ -3079,20 +3433,8 @@ const VideoDetailView: Component<VideoDetailsProps> = (props) => {
                                             video?.actions?.setShuffle(!video?.shuffle());
                                         }} onRepeatClick={() => {
                                             video?.actions?.setRepeat(!video?.repeat());
-                                        }} onIndexMoved={(index1, index2) => {
-                                            if (video?.index() === index1)
-                                                video?.actions.setIndex(index2);
-                                            else if (video?.index() === index2)
-                                                video?.actions.setIndex(index1);
-                                        }} onVideoRemoved={(index) => {
-                                            const v = video;
-                                            const i = v?.index();
-                                            const q = v?.queue();
-                                            if (!v || i === undefined || !q) {
-                                                return;
-                                            }
-    
-                                            video?.actions.setQueue(i > index ? i - 1 : i, q.slice(0, index).concat(q.slice(index + 1)), video?.repeat(), video?.shuffle());
+                                        }} onSwap={(index1, index2) => video?.actions.swapInQueue(index1, index2)} onVideoRemoved={(index) => {
+                                            video?.actions.removeFromQueue(index);
                                         }} />
                                 </Show>
 

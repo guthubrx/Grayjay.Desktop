@@ -1,5 +1,7 @@
 import { createContext, useContext, JSX, ParentComponent, createSignal, Accessor, batch, createMemo, createEffect, onMount } from "solid-js";
 import StateGlobal from "../state/StateGlobal";
+import { shuffleArray, swap } from "../utility";
+import { insertRandomlyAfter, shuffleAroundIndex } from "./queueShuffle";
 import { IOrderedPlatformVideo, WatchLaterBackend } from "../backend/WatchLaterBackend";
 import { IPlatformVideo } from "../backend/models/content/IPlatformVideo";
 import { IPlatformContent } from "../backend/models/content/IPlatformContent";
@@ -7,10 +9,11 @@ import { ContentType } from "../backend/models/ContentType";
 import { Duration } from "luxon";
 import { SettingsBackend } from "../backend/SettingsBackend";
 import StateWebsocket from "../state/StateWebsocket";
-import { DetailsBackend } from "../backend/DetailsBackend";
+import { DetailsBackend, IVideoLoadResult } from "../backend/DetailsBackend";
 import { Pager } from "../backend/models/pagers/Pager";
 import { WindowBackend } from "../backend/WindowBackend";
 import { replaceUnplayedSmartMixTail } from "../utils/smartMixQueue";
+import UIOverlay from "../state/UIOverlay";
 
 export enum VideoState {
     Closed = 0,
@@ -59,14 +62,19 @@ export interface VideoContextValue {
     desiredMode: Accessor<VideoMode>;
     theatrePinned: Accessor<boolean>;
     volume: Accessor<number>;
+    reopenCount: Accessor<number>;
+    urlOpenCount: Accessor<number>;
     bingeChannelUrl: Accessor<string | undefined>;
     minimizedVideos: Accessor<VideoContextValue[]>;
     activePlaybackVideoId: Accessor<string | undefined>;
+    //queueType watch later, playlist en queue of undefined
     actions: {
         openVideo: (video: IPlatformVideo, time?: Duration, videoState?: VideoState) => void;
         openVideoByUrl: (url: string, time?: Duration, videoState?: VideoState) => void;
         setQueue: (index: number, queue: IPlatformVideo[], repeat?: boolean, shuffle?: boolean, videoState?: VideoState, time?: Duration, startTimes?: (Duration | undefined)[], metadata?: (VideoQueueItemMeta | undefined)[]) => void;
         addToQueue: (v: IPlatformVideo) => void;
+        removeFromQueue: (position: number) => void;
+        swapInQueue: (index1: number, index2: number) => void;
         replaceUnplayedSmartMixTail: (sessionId: string, queue: IPlatformVideo[], metadata: (VideoQueueItemMeta | undefined)[]) => boolean;
         setIndex: (index: number) => void;
         consumeAndSetIndex: (index: number) => void;
@@ -82,6 +90,7 @@ export interface VideoContextValue {
         startBinge: (channelUrl: string, videos: IPlatformVideo[], pager: Pager<IPlatformContent>) => void;
         stopBinge: () => void;
         requestPlayback: () => void;
+        takePreloadedVideoLoad: (url: string) => IVideoLoadResult | undefined;
     }
 };
 
@@ -148,17 +157,26 @@ export const VideoProvider: ParentComponent<VideoContextProps> = (props) => {
         persistSettings?: boolean;
         isMain?: boolean;
     }): VideoContextValue => {
-        const [queue, setQueue] = createSignal<IPlatformVideo[] | undefined>(options.initialQueue);
+        const [baseQueue, setBaseQueue] = createSignal<IPlatformVideo[] | undefined>(options.initialQueue);
+        const [shuffledQueue, setShuffledQueue] = createSignal<IPlatformVideo[] | undefined>(
+            options.initialShuffle && options.initialQueue ? [ ...options.initialQueue ] : undefined
+        );
         const [queueStartTimes, setQueueStartTimes] = createSignal<(Duration | undefined)[] | undefined>(options.initialQueueStartTimes);
         const [queueMetadata, setQueueMetadata] = createSignal<(VideoQueueItemMeta | undefined)[] | undefined>(options.initialQueueMetadata);
         const [index, setIndex] = createSignal<number | undefined>(options.initialIndex);
         const [startTime, setStartTime] = createSignal<Duration | undefined>(options.initialStartTime);
         const [state, setState] = createSignal<VideoState>(options.initialState ?? VideoState.Closed);
         const [repeat, setRepeat] = createSignal<boolean>(options.initialRepeat ?? false);
-        const [shuffle, setShuffle] = createSignal<boolean>(options.initialShuffle ?? false);
         const [desiredMode, setDesiredModeInternal] = createSignal<VideoMode>(options.initialDesiredMode ?? VideoMode.Theatre);
         const [theatrePinned, setTheatrePinnedInternal] = createSignal<boolean>(options.initialTheatrePinned ?? true);
         const [volume, setVolumeInternal] = createSignal<number>(options.initialVolume ?? 1);
+        const [reopenCount, setReopenCount] = createSignal(0);
+        const [urlOpenCount, setUrlOpenCount] = createSignal(0);
+        const shuffle = () => shuffledQueue() !== undefined;
+        const queue = createMemo(() => shuffledQueue() ?? baseQueue());
+
+        // Kept until the view takes it; valid only while its load is still the newest request.
+        let preloadedVideoLoad: IVideoLoadResult | undefined;
 
         contextInternals.set(options.id, { queueStartTimes });
 
@@ -193,7 +211,8 @@ export const VideoProvider: ParentComponent<VideoContextProps> = (props) => {
                 setStartTime(time);
                 setQueueStartTimes(time ? [time] : undefined);
                 setQueueMetadata(undefined);
-                setQueue([ v ]);
+                setBaseQueue([ v ]);
+                setShuffledQueue(undefined);
                 if (state() !== desiredVideoState)
                     setVideoState(desiredVideoState);
             });
@@ -209,14 +228,52 @@ export const VideoProvider: ParentComponent<VideoContextProps> = (props) => {
             const desiredVideoState = videoState ?? VideoState.Maximized;
             if (state() !== desiredVideoState)
                 setVideoState(desiredVideoState);
-            const videoLoadResult = await DetailsBackend.videoLoad(url);
+            const requestId = DetailsBackend.nextVideoRequestId();
+            setUrlOpenCount(count => count + 1);
+            let videoLoadResult: IVideoLoadResult;
+            try {
+                videoLoadResult = await DetailsBackend.videoLoad(url, requestId);
+            } catch (error) {
+                if (index() !== undefined && DetailsBackend.isNewestVideoRequest(requestId)) {
+                    // The failed load released the open video's play token, so the view loads it again.
+                    setReopenCount(count => count + 1);
+                }
+                throw error;
+            }
+            if (videoLoadResult.superseded) {
+                return;
+            }
+
+            const openVideoUrl = video()?.backendUrl ?? video()?.url;
+            const loadedVideoUrl = videoLoadResult.video.backendUrl ?? videoLoadResult.video.url;
+            preloadedVideoLoad = videoLoadResult;
             batch(() => {
                 setIndex(0);
                 setStartTime(time);
                 setQueueStartTimes(time ? [time] : undefined);
                 setQueueMetadata(undefined);
-                setQueue([ videoLoadResult.video ]);
+                setBaseQueue([ videoLoadResult.video ]);
+                setShuffledQueue(undefined);
+                if (openVideoUrl !== undefined && openVideoUrl === loadedVideoUrl) {
+                    // The load replaced the open video's sources, but the details view only reloads when the URL changes.
+                    setReopenCount(count => count + 1);
+                }
             });
+        };
+
+        const takePreloadedVideoLoad = (url: string): IVideoLoadResult | undefined => {
+            const preloaded = preloadedVideoLoad;
+            if (!preloaded || preloaded.requestId === undefined || !DetailsBackend.isNewestVideoRequest(preloaded.requestId)) {
+                preloadedVideoLoad = undefined;
+                return undefined;
+            }
+
+            if ((preloaded.video.backendUrl ?? preloaded.video.url) !== url) {
+                return undefined;
+            }
+
+            preloadedVideoLoad = undefined;
+            return preloaded;
         };
 
         const sq = (targetIndex: number, nextQueue: IPlatformVideo[], nextRepeat?: boolean, nextShuffle?: boolean, videoState?: VideoState, time?: Duration, startTimes?: (Duration | undefined)[], metadata?: (VideoQueueItemMeta | undefined)[]) => {
@@ -227,33 +284,136 @@ export const VideoProvider: ParentComponent<VideoContextProps> = (props) => {
 
             options.beforeReplace?.();
             const desiredVideoState = videoState ?? VideoState.Maximized;
-            const normalizedStartTimes = startTimes?.slice(0, nextQueue.length);
-            const normalizedMetadata = metadata?.slice(0, nextQueue.length);
+            const videos = [ ...nextQueue ];
+            const normalizedStartTimes = startTimes?.slice(0, videos.length);
+            const normalizedMetadata = metadata?.slice(0, videos.length);
             batch(() => {
-                setIndex(targetIndex);
-                setQueue(nextQueue);
-                setQueueStartTimes(normalizedStartTimes);
-                setQueueMetadata(normalizedMetadata);
-                setStartTime(normalizedStartTimes?.[targetIndex] ?? time);
+                setBaseQueue(videos);
+                if (nextShuffle === true) {
+                    setShuffledQueue(shuffleArray([ ...videos ]));
+                    setIndex(0);
+                    setQueueStartTimes(undefined);
+                    setQueueMetadata(undefined);
+                    setStartTime(time);
+                } else {
+                    setShuffledQueue(undefined);
+                    setIndex(targetIndex);
+                    setQueueStartTimes(normalizedStartTimes);
+                    setQueueMetadata(normalizedMetadata);
+                    setStartTime(normalizedStartTimes?.[targetIndex] ?? time);
+                }
                 if (nextRepeat !== undefined)
                     setRepeat(nextRepeat);
-                if (nextShuffle !== undefined)
-                    setShuffle(nextShuffle);
                 if (state() !== desiredVideoState)
                     setVideoState(desiredVideoState);
             });
         };
 
         const addToQueue = (nextVideo: IPlatformVideo) => {
-            if (index() === undefined) {
+            const currentIndex = index();
+            if (currentIndex === undefined) {
                 openVideo(nextVideo);
                 return;
             }
 
+            const base = baseQueue() ?? [];
+            if (base.some(item => item.url === nextVideo.url)) {
+                UIOverlay.toast("Already queued");
+                return;
+            }
+
             batch(() => {
-                setQueue([ ... (queue() ?? []), nextVideo ]);
+                setBaseQueue([ ...base, nextVideo ]);
+                const shuffled = shuffledQueue();
+                if (shuffled) {
+                    setShuffledQueue(insertRandomlyAfter(shuffled, currentIndex, nextVideo));
+                }
                 setQueueStartTimes(prev => prev ? [...prev, undefined] : undefined);
                 setQueueMetadata(prev => prev ? [...prev, undefined] : undefined);
+            });
+
+            const name = nextVideo.name.length > 20 ? nextVideo.name.substring(0, 20) + "..." : nextVideo.name;
+            UIOverlay.toast("Queued [" + name + "]");
+        };
+
+        const removeFromQueue = (position: number) => {
+            const currentIndex = index();
+            const activeQueue = queue();
+            if (currentIndex === undefined || !activeQueue || position < 0 || position >= activeQueue.length) {
+                return;
+            }
+
+            const removedVideo = activeQueue[position];
+            const remaining = activeQueue.slice(0, position).concat(activeQueue.slice(position + 1));
+            batch(() => {
+                if (shuffledQueue()) {
+                    const base = baseQueue() ?? [];
+                    const basePosition = base.indexOf(removedVideo);
+                    setShuffledQueue(remaining);
+                    setBaseQueue(basePosition >= 0 ? base.slice(0, basePosition).concat(base.slice(basePosition + 1)) : base);
+                } else {
+                    setBaseQueue(remaining);
+                    setQueueStartTimes(prev => prev ? prev.slice(0, position).concat(prev.slice(position + 1)) : undefined);
+                    setQueueMetadata(prev => prev ? prev.slice(0, position).concat(prev.slice(position + 1)) : undefined);
+                }
+
+                const newIndex = currentIndex > position ? currentIndex - 1 : currentIndex;
+                setIndex(Math.min(newIndex, remaining.length - 1));
+                if (position === currentIndex) {
+                    setStartTime(undefined);
+                }
+            });
+        };
+
+        const swapInQueue = (index1: number, index2: number) => {
+            const activeQueue = queue();
+            if (!activeQueue || index1 < 0 || index2 < 0 || index1 >= activeQueue.length || index2 >= activeQueue.length) {
+                return;
+            }
+
+            batch(() => {
+                if (shuffledQueue()) {
+                    setBaseQueue(activeQueue);
+                    setShuffledQueue(undefined);
+                } else {
+                    const st = queueStartTimes();
+                    if (st && index1 < st.length && index2 < st.length) {
+                        const nextSt = [ ...st ];
+                        swap(nextSt, index1, index2);
+                        setQueueStartTimes(nextSt);
+                    }
+                    const md = queueMetadata();
+                    if (md && index1 < md.length && index2 < md.length) {
+                        const nextMd = [ ...md ];
+                        swap(nextMd, index1, index2);
+                        setQueueMetadata(nextMd);
+                    }
+                }
+
+                // Swapped in place on purpose: VirtualDragDropList tracks rows by index mid-drag,
+                // and a new array reference would make it remap them before applying the swap.
+                swap(activeQueue, index1, index2);
+
+                const currentIndex = index();
+                if (currentIndex === index1) {
+                    setIndex(index2);
+                } else if (currentIndex === index2) {
+                    setIndex(index1);
+                }
+            });
+        };
+
+        const setShuffle = (value: boolean) => {
+            const base = baseQueue();
+            const currentVideo = video();
+            if (!base || !currentVideo) {
+                return;
+            }
+
+            const baseIndex = base.indexOf(currentVideo);
+            batch(() => {
+                setShuffledQueue(value ? shuffleAroundIndex(base, baseIndex) : undefined);
+                setIndex(baseIndex);
             });
         };
 
@@ -261,7 +421,8 @@ export const VideoProvider: ParentComponent<VideoContextProps> = (props) => {
             const replacement = replaceUnplayedSmartMixTail(queue(), queueMetadata(), index(), sessionId, nextQueue, nextMetadata);
             if (!replacement) return false;
             batch(() => {
-                setQueue(replacement.queue);
+                setBaseQueue(replacement.queue);
+                setShuffledQueue(undefined);
                 setQueueMetadata(replacement.metadata);
             });
             return true;
@@ -271,13 +432,21 @@ export const VideoProvider: ParentComponent<VideoContextProps> = (props) => {
             const currentIndex = index();
             const currentQueue = queue();
             if (currentIndex === undefined || !currentQueue || targetIndex === currentIndex) return;
+            const removedVideo = currentQueue[currentIndex];
             const newQueue = currentQueue.filter((_, i) => i !== currentIndex);
             const newIndex = targetIndex > currentIndex ? targetIndex - 1 : targetIndex;
             const newStartTimes = queueStartTimes()?.filter((_, i) => i !== currentIndex);
             const newMetadata = queueMetadata()?.filter((_, i) => i !== currentIndex);
             const resolvedIndex = Math.max(0, Math.min(newIndex, newQueue.length - 1));
             batch(() => {
-                setQueue(newQueue);
+                if (shuffledQueue()) {
+                    const base = baseQueue() ?? [];
+                    const basePos = base.indexOf(removedVideo);
+                    setShuffledQueue(newQueue);
+                    setBaseQueue(basePos >= 0 ? base.filter((_, i) => i !== basePos) : base);
+                } else {
+                    setBaseQueue(newQueue);
+                }
                 setIndex(resolvedIndex);
                 setQueueStartTimes(newStartTimes);
                 setQueueMetadata(newMetadata);
@@ -286,9 +455,13 @@ export const VideoProvider: ParentComponent<VideoContextProps> = (props) => {
         };
 
         const closeVideo = () => {
+            if (options.isMain && (index() !== undefined || DetailsBackend.isNewestVideoLoadPending())) {
+                DetailsBackend.videoClose().catch((error) => console.warn("Failed to release the playback tracker", error));
+            }
             batch(() => {
                 setIndex(undefined);
-                setQueue(undefined);
+                setBaseQueue(undefined);
+                setShuffledQueue(undefined);
                 setQueueStartTimes(undefined);
                 setQueueMetadata(undefined);
                 setStartTime(undefined);
@@ -337,7 +510,11 @@ export const VideoProvider: ParentComponent<VideoContextProps> = (props) => {
         if (options.isMain) {
             extendMainQueue = (videos: IPlatformVideo[]) => {
                 batch(() => {
-                    setQueue(prev => [ ...(prev ?? []), ...videos ]);
+                    setBaseQueue(prev => [ ...(prev ?? []), ...videos ]);
+                    const shuffled = shuffledQueue();
+                    if (shuffled) {
+                        setShuffledQueue([ ...shuffled, ...videos ]);
+                    }
                     setQueueStartTimes(prev => prev ? [ ...prev, ...videos.map(() => undefined) ] : undefined);
                     setQueueMetadata(prev => prev ? [ ...prev, ...videos.map(() => undefined) ] : undefined);
                 });
@@ -358,6 +535,8 @@ export const VideoProvider: ParentComponent<VideoContextProps> = (props) => {
             desiredMode,
             theatrePinned,
             volume,
+            reopenCount,
+            urlOpenCount,
             bingeChannelUrl: options.isMain ? bingeChannelUrl : noopBingeChannelUrl,
             minimizedVideos,
             activePlaybackVideoId,
@@ -374,6 +553,8 @@ export const VideoProvider: ParentComponent<VideoContextProps> = (props) => {
                 setQueue: sq,
                 closeVideo,
                 addToQueue,
+                removeFromQueue,
+                swapInQueue,
                 replaceUnplayedSmartMixTail: replaceSmartMixTail,
                 setState: setVideoState,
                 setRepeat,
@@ -385,7 +566,8 @@ export const VideoProvider: ParentComponent<VideoContextProps> = (props) => {
                 setStartTime,
                 startBinge,
                 stopBinge: options.isMain ? stopBinge : () => {},
-                requestPlayback: () => setActivePlaybackVideoId(options.id)
+                requestPlayback: () => setActivePlaybackVideoId(options.id),
+                takePreloadedVideoLoad
             }
         };
     };

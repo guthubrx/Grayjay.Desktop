@@ -7,7 +7,7 @@
     <Platforms>AnyCPU;x64</Platforms>
     <OutputType>library</OutputType>
     <RuntimeIdentifiers>win-x86;win-x64;win-arm64;linux-x64;linux-arm;linux-arm64;osx-x64;osx-arm64</RuntimeIdentifiers>
-    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">$(NETCoreSdkRuntimeIdentifier)</RuntimeIdentifier>
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">$(NETCoreSdkPortableRuntimeIdentifier)</RuntimeIdentifier>
     <AssemblyVersion>1.10.0.0</AssemblyVersion>
   </PropertyGroup>
 
@@ -67,10 +67,10 @@
       <TargetPath>ffmpeg</TargetPath>
     </ContentWithTargetPath>
 
-    <ContentWithTargetPath Include="deps/win-x64/libcurl.dll" Condition="'$(RuntimeIdentifier)'=='win-x64'">
+    <ContentWithTargetPath Include="deps/win-x64/libcurl-impersonate.dll" Condition="'$(RuntimeIdentifier)'=='win-x64'">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-      <TargetPath>libcurl.dll</TargetPath>
+      <TargetPath>libcurl-impersonate.dll</TargetPath>
     </ContentWithTargetPath>
     <ContentWithTargetPath Include="deps/linux-x64/libcurl-impersonate.so" Condition="'$(RuntimeIdentifier)'=='linux-x64'">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
@@ -164,7 +164,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Grayjay.Engine\Grayjay.Engine\Grayjay.Engine.csproj" />
-    <ProjectReference Include="..\FUTO.MDNS\FUTO.MDNS\FUTO.MDNS.csproj" />
     <ProjectReference Include="..\SyncServer\SyncClient\SyncClient.csproj" />
     <ProjectReference Include="..\SyncServer\SyncShared\SyncShared.csproj" />
   </ItemGroup>

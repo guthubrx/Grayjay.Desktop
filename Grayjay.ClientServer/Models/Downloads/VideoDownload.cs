@@ -2,6 +2,7 @@
 using Grayjay.ClientServer.Exceptions;
 using Grayjay.ClientServer.Helpers;
 using Grayjay.ClientServer.Parsers;
+using Grayjay.ClientServer.Sabr;
 using Grayjay.ClientServer.Settings;
 using Grayjay.ClientServer.States;
 using Grayjay.ClientServer.Transcoding;
@@ -40,6 +41,9 @@ namespace Grayjay.ClientServer.Models.Downloads
 
         public long? TargetPixelCount { get; set; }
         public long? TargetBitrate { get; set; }
+        // Set while the details are live when the chosen video carries the audio, so a re-pick keeps a muxed source.
+        // Saved details lose the descriptor type, so this is never derived from them.
+        public bool RequireMuxedVideo { get; set; }
         public string? TargetLanguage { get; set; }
         public string? SubtitleName { get; set; }
 
@@ -69,9 +73,17 @@ namespace Grayjay.ClientServer.Models.Downloads
         public ISubtitleSource? SubtitleSourceLive { get; set; }
         public ISubtitleSource? SubtitleSourcetoUse => SubtitleSourceLive ?? SubtitleSource;
 
+        // Not persisted: a restored download has no live sources and always prepares again.
+        [JsonIgnore]
         public DateTime? PrepareTime { get; set; }
         public double Progress { get; set; } = 0.0;
-        public bool IsCancelled { get; set; } = false;
+        [JsonIgnore]
+        private readonly CancellationTokenSource _cancellationSource = new CancellationTokenSource();
+        [JsonIgnore]
+        public CancellationToken CancellationToken => _cancellationSource.Token;
+        // A download read fails (and is retried where supported) after this long without data, instead of waiting on a dead connection.
+        [JsonIgnore]
+        internal TimeSpan ReadIdleTimeout { get; set; } = TimeSpan.FromSeconds(60);
 
         public long DownloadSpeedVideo { get; set; }
         public long DownloadSpeedAudio { get; set; }
@@ -139,14 +151,19 @@ namespace Grayjay.ClientServer.Models.Downloads
 
             SubtitleName = subtitleSource?.Name;
 
-            VideoSourceRequiresLive = (videoSource is DashManifestRawSource dashManifestRawSource && dashManifestRawSource.HasGenerate) ||
+            VideoSourceRequiresLive = videoSource is UMPVideoFormatSource || videoSource is UMPSource ||
+                (videoSource is DashManifestRawSource dashManifestRawSource && dashManifestRawSource.HasGenerate) ||
                 (videoSource is JSSource videoJSSource && (videoJSSource.HasRequestExecutor || videoJSSource.HasRequestModifier));
-            AudioSourceRequiresLive = (audioSource is DashManifestRawAudioSource dashManifestRawAudioSource && dashManifestRawAudioSource.HasGenerate) ||
+            AudioSourceRequiresLive = audioSource is UMPAudioFormatSource ||
+                (audioSource is DashManifestRawAudioSource dashManifestRawAudioSource && dashManifestRawAudioSource.HasGenerate) ||
                 (audioSource is JSSource audioJSSource && (audioJSSource.HasRequestExecutor || audioJSSource.HasRequestModifier));
             SubtitleSourceRequiresLive = subtitleSource?.HasFetch ?? false;
 
             RequireVideoSource = videoSource != null;
             RequireAudioSource = audioSource != null;
+            RequireMuxedVideo = videoSource != null && audioSource == null && VideoSourceHasAudio(video, videoSource);
+            //Live sources are fetched again in Prepare, as before
+            PrepareTime = (VideoSourceRequiresLive || AudioSourceRequiresLive || SubtitleSourceRequiresLive) ? null : DateTime.Now;
         }
 
         public VideoDownload WithGroup(string groupType, string groupId)
@@ -193,7 +210,7 @@ namespace Grayjay.ClientServer.Models.Downloads
             OnStateChanged?.Invoke(this, state);
         }
 
-        public void Prepare(ManagedHttpClient client)
+        public void Prepare(ManagedHttpClient client, CancellationToken cancel = default)
         {
             if (Video == null && VideoDetails == null)
                 throw new InvalidOperationException("Missing information for download to complete");
@@ -219,6 +236,11 @@ namespace Grayjay.ClientServer.Models.Downloads
                 SubtitleSourceLive = null;
             }
 
+            if (VideoSource is IWidevineSource || AudioSource is IWidevineSource)
+            {
+                throw new DownloadException("DRM protected sources cannot be downloaded", false);
+            }
+
             //The following exceptions seem contradictory for certain cases.
             //if (Video == null && VideoDetails == null) //Include query options?
             //    throw new InvalidDataException("Missing information for download to complete");
@@ -230,96 +252,196 @@ namespace Grayjay.ClientServer.Models.Downloads
                 var originalContent = StatePlatform.GetContentDetails(Video.Url);
                 if (!(originalContent is PlatformVideoDetails))
                     throw new InvalidOperationException("Original content is not media");
-                var original = (PlatformVideoDetails)originalContent;
-
-                if (original.Video.HasAnySource() && !original.IsDownloadable())
-                {
-                    Logger.i(nameof(VideoDownload), $"Attempted to download unsupported video [{original.Name}]:{original.Url}");
-                    throw new DownloadException("Unsupported video for downloading", false);
-                }
-
-                VideoSourceMetaDataOverride = null;
-                VideoSourceMimeTypeOverride = null;
-                AudioSourceMetaDataOverride = null;
-                AudioSourceMimeTypeOverride = null;
-
-                VideoDetails = original;
-                if (VideoSource == null && TargetPixelCount != null)
-                {
-                    var videoSources = new List<IVideoSource>();
-                    foreach (var source in original.Video.VideoSources)
-                    {
-                        if (source is HLSManifestSource hlsManifestSource)
-                        {
-                            try
-                            {
-                                var modifier = hlsManifestSource!.GetRequestModifier();
-                                var res = ModifierHttp.GetBytes(client, hlsManifestSource!.Url, modifier);
-                                if (res.IsOk)
-                                {
-                                    var sources = HLS.ParseToVideoSources(source, Encoding.UTF8.GetString(res.Bytes), res.FinalUrl);
-                                    foreach (var subSource in sources)
-                                        if (subSource != null)
-                                            subSource.Modifier = modifier;
-                                    videoSources.AddRange(sources);
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                Logger.i(nameof(VideoDownload), $"Failed to fetch hls manifest: {ex.Message}");
-                            }
-                        }
-                        else if (source.IsDownloadable())
-                            videoSources.Add(source);
-                    }
-
-                    var vsource = VideoHelper.SelectBestVideoSource(videoSources, (int)TargetPixelCount, new List<string>(), TargetLanguage, TargetLanguage != null);
-                    if (vsource != null)
-                    {
-                        if (vsource is VideoUrlSource || vsource is DashManifestRawSource)
-                            VideoSource = vsource;
-                        else
-                            throw new DownloadException("Video source is not supported for downloading (yet)", false);
-                    }
-                }
-
-                if (AudioSource == null && TargetBitrate != null)
-                {
-                    var audioSources = new List<IAudioSource>();
-                    if (original.Video is UnMuxedVideoDescriptor unmuxed)
-                    {
-                        foreach (var source in unmuxed.AudioSources)
-                        {
-                            if (source is HLSManifestAudioSource hLSManifestAudioSource)
-                            {
-                                continue;
-                            }
-                            else if (source.IsDownloadable())
-                                audioSources.Add(source);
-                        }
-                    }
-
-                    var asource = VideoHelper.SelectBestAudioSource(audioSources, new List<string>(), TargetLanguage, TargetBitrate, TargetLanguage != null);
-                    if (asource == null && VideoSource == null)
-                        throw new DownloadException("Could not find a valid video or audio source for download", false);
-
-                    if (asource == null)
-                        AudioSource = null;
-                    else if (asource is AudioUrlSource || asource is DashManifestRawAudioSource)
-                        AudioSource = asource;
-                    else
-                        throw new DownloadException("Audio source is not supported for downloading (yet)", false);
-                }
-
-                if (SubtitleSource == null && SubtitleName != null)
-                {
-                    SubtitleSourceLive = original.Subtitles.FirstOrDefault(s => s.Name == SubtitleName);
-                    SubtitleSource = (!SubtitleSourceLive.HasFetch) ? new SubtitleSource.Serializable(SubtitleSourceLive) : null;
-                }
-                if (VideoSource == null && AudioSource == null)
-                    throw new DownloadException("No valid sources found for video/audio", false);
+                cancel.ThrowIfCancellationRequested();
+                SelectSources(client, (PlatformVideoDetails)originalContent, cancel);
             }
         }
+
+        /// <summary>Picks the sources to download from freshly fetched details, using the targets for any source not already set.</summary>
+        internal void SelectSources(ManagedHttpClient client, PlatformVideoDetails original, CancellationToken cancel)
+        {
+            if (original.Video.HasAnySource() && !original.IsDownloadable())
+            {
+                Logger.i(nameof(VideoDownload), $"Attempted to download unsupported video [{original.Name}]:{original.Url}");
+                throw new DownloadException("Unsupported video for downloading", false);
+            }
+
+            VideoSourceMetaDataOverride = null;
+            VideoSourceMimeTypeOverride = null;
+            AudioSourceMetaDataOverride = null;
+            AudioSourceMimeTypeOverride = null;
+
+            VideoDetails = original;
+            var hlsMasterPlaylists = new Dictionary<IVideoSource, (MasterPlaylist Playlist, IRequestModifier? Modifier)>();
+            if (VideoSource == null && TargetPixelCount != null)
+            {
+                var videoSources = new List<IVideoSource>();
+                foreach (var source in VideoHelper.ExpandUMPVideoSources(original.Video.VideoSources))
+                {
+                    if (source is IWidevineSource)
+                    {
+                        continue;
+                    }
+
+                    if (source is HLSManifestSource hlsManifestSource)
+                    {
+                        try
+                        {
+                            var modifier = hlsManifestSource!.GetRequestModifier();
+                            var res = ModifierHttp.GetBytes(client, hlsManifestSource!.Url, modifier, cancel: cancel, readIdleTimeout: ReadIdleTimeout);
+                            if (res.IsOk)
+                            {
+                                var content = Encoding.UTF8.GetString(res.Bytes);
+                                if (HLS.IsMediaPlaylist(content))
+                                {
+                                    Logger.i(nameof(VideoDownload), $"HLS manifest has no variants to download, skipping source: {hlsManifestSource.Url}");
+                                    continue;
+                                }
+                                var masterPlaylist = HLS.ParseMasterPlaylist(content, res.FinalUrl);
+                                var sources = masterPlaylist.GetVideoSources();
+                                if (sources.Count == 0)
+                                {
+                                    Logger.i(nameof(VideoDownload), $"HLS manifest has no variants to download, skipping source: {hlsManifestSource.Url}");
+                                }
+                                foreach (var subSource in sources)
+                                {
+                                    subSource.Modifier = modifier;
+                                    hlsMasterPlaylists[subSource] = (masterPlaylist, modifier);
+                                }
+                                videoSources.AddRange(sources);
+                            }
+                        }
+                        catch (Exception ex) when (!cancel.IsCancellationRequested)
+                        {
+                            Logger.i(nameof(VideoDownload), $"Failed to fetch hls manifest: {ex.Message}");
+                        }
+                    }
+                    else if (source.IsDownloadable())
+                        videoSources.Add(source);
+                }
+
+                //A re-pick of a download whose video carried the audio must not fall back to a video-only source
+                if (RequireMuxedVideo && original.Video is UnMuxedVideoDescriptor)
+                {
+                    videoSources = videoSources.Where(videoSource => VideoSourceHasAudio(original, videoSource)).ToList();
+                    if (videoSources.Count == 0)
+                        throw new DownloadException("No downloadable video source with audio found", true);
+                }
+
+                var vsource = VideoHelper.SelectBestVideoSource(videoSources, (int)TargetPixelCount, new List<string>(), TargetLanguage, TargetLanguage != null);
+                if (vsource != null)
+                {
+                    if (vsource is VideoUrlSource || vsource is DashManifestRawSource || vsource is UMPVideoFormatSource)
+                        VideoSource = vsource;
+                    else
+                        throw new DownloadException("Video source is not supported for downloading (yet)", false);
+                }
+
+                if (AudioSource == null && vsource is HLSVariantVideoUrlSource hlsVariant && hlsMasterPlaylists.TryGetValue(hlsVariant, out var hlsMaster))
+                {
+                    var renditions = hlsMaster.Playlist.GetAudioSourcesForVariant(hlsVariant.Url);
+                    foreach (var rendition in renditions)
+                        rendition.Modifier = hlsMaster.Modifier;
+                    AudioSource = SelectHLSAudioSource(renditions, TargetLanguage);
+                }
+            }
+
+            if (AudioSource == null && TargetBitrate != null)
+            {
+                var audioSources = new List<IAudioSource>();
+                audioSources.AddRange(VideoHelper.GetUMPAudioSources(original.Video.VideoSources).Where(audioSource => audioSource.IsDownloadable()));
+                if (original.Video is UnMuxedVideoDescriptor unmuxed)
+                {
+                    foreach (var source in unmuxed.AudioSources)
+                    {
+                        if (source is HLSManifestAudioSource hlsManifestAudioSource)
+                            audioSources.AddRange(ResolveHLSAudioSources(client, hlsManifestAudioSource, cancel, ReadIdleTimeout));
+                        else if (source.IsDownloadable())
+                            audioSources.Add(source);
+                    }
+                }
+
+                var asource = VideoHelper.SelectBestAudioSource(audioSources, new List<string>(), TargetLanguage, TargetBitrate, TargetLanguage != null);
+                if (asource == null && VideoSource == null)
+                    throw new DownloadException("Could not find a valid video or audio source for download", false);
+
+                if (asource == null)
+                    AudioSource = null;
+                else if (asource is AudioUrlSource || asource is DashManifestRawAudioSource || asource is UMPAudioFormatSource)
+                    AudioSource = asource;
+                else
+                    throw new DownloadException("Audio source is not supported for downloading (yet)", false);
+            }
+
+            if (RequireAudioSource && AudioSource == null && VideoSource != null && !VideoSourceHasAudio(original, VideoSource))
+                throw new DownloadException("No downloadable audio source found", true);
+
+            if (SubtitleSource == null && SubtitleName != null)
+            {
+                SubtitleSourceLive = original.Subtitles.FirstOrDefault(subtitle => subtitle.Name == SubtitleName);
+                SubtitleSource = (!SubtitleSourceLive.HasFetch) ? new SubtitleSource.Serializable(SubtitleSourceLive) : null;
+            }
+            if (VideoSource == null && AudioSource == null)
+                throw new DownloadException("No valid sources found for video/audio", false);
+            if (VideoSource != null && AudioSource == null && VideoSourceHasAudio(original, VideoSource))
+                RequireMuxedVideo = true;
+            PrepareTime = DateTime.Now;
+        }
+
+        /// <summary>True when the video file itself will contain audio: muxed descriptors, HLS variants and DASH manifests.</summary>
+        internal static bool VideoSourceHasAudio(PlatformVideoDetails? details, IVideoSource source)
+        {
+            return (details?.Video != null && details.Video is not UnMuxedVideoDescriptor) || source is HLSVariantVideoUrlSource || source is DashManifestRawSource
+                || source.Container == "application/vnd.apple.mpegurl";
+        }
+
+        /// <summary>Picks the HLS audio rendition matching the language (or the primary language), else the first, which is the default.</summary>
+        internal static HLSVariantAudioUrlSource? SelectHLSAudioSource(List<HLSVariantAudioUrlSource> sources, string? preferredLanguage)
+        {
+            preferredLanguage ??= GrayjaySettings.Instance.Playback.GetPrimaryLanguage();
+            return sources.FirstOrDefault(source => preferredLanguage != null && source.Language == preferredLanguage) ?? sources.FirstOrDefault();
+        }
+
+        /// <summary>Fetches an HLS audio manifest and expands it into downloadable playlists, empty when it cannot be fetched.</summary>
+        internal static List<HLSVariantAudioUrlSource> ResolveHLSAudioSources(ManagedHttpClient client, HLSManifestAudioSource source, CancellationToken cancel, TimeSpan? readIdleTimeout)
+        {
+            try
+            {
+                var modifier = source.GetRequestModifier();
+                var res = ModifierHttp.GetBytes(client, source.Url, modifier, cancel: cancel, readIdleTimeout: readIdleTimeout);
+                if (!res.IsOk)
+                {
+                    Logger.i(nameof(VideoDownload), $"Failed to fetch hls audio manifest [{res.Code}]: {source.Url}");
+                    return new List<HLSVariantAudioUrlSource>();
+                }
+
+                var sources = HLS.ParseToAudioSources(Encoding.UTF8.GetString(res.Bytes), res.FinalUrl);
+                foreach (var resolved in sources)
+                {
+                    resolved.Modifier = modifier;
+                    if (resolved.Language == Language.UNKNOWN && !string.IsNullOrEmpty(source.Language))
+                        resolved.Language = source.Language;
+                    if (resolved.Bitrate == 0)
+                        resolved.Bitrate = source.Bitrate;
+                    if (sources.Count == 1 && !string.IsNullOrEmpty(source.Name))
+                        resolved.Name = source.Name;
+                    resolved.Duration = source.Duration;
+                    resolved.Priority = source.Priority;
+                    resolved.Original = source.Original;
+                }
+                return sources;
+            }
+            catch (Exception ex) when (!cancel.IsCancellationRequested)
+            {
+                Logger.i(nameof(VideoDownload), $"Failed to fetch hls audio manifest: {ex.Message}");
+                return new List<HLSVariantAudioUrlSource>();
+            }
+        }
+        public void Cancel()
+        {
+            _cancellationSource.Cancel();
+        }
+
         public async Task Download(ManagedHttpClient client, Action<double> onProgress, CancellationToken cancel = default)
         {
             Logger.i(nameof(VideoDownload), $"VideoDownload Download [{Video.Name}]");
@@ -333,8 +455,13 @@ namespace Grayjay.ClientServer.Models.Downloads
             if (VideoDetails.ID.Value == null)
                 throw new InvalidOperationException("Video has no id");
 
-            if (IsCancelled)
-                throw new OperationCanceledException("Download got cancelled");
+            cancel.ThrowIfCancellationRequested();
+
+            if (AudioSourceToUse is HLSManifestAudioSource hlsManifestAudioSource)
+            {
+                AudioSourceLive = SelectHLSAudioSource(ResolveHLSAudioSources(client, hlsManifestAudioSource, cancel, ReadIdleTimeout), TargetLanguage)
+                    ?? throw new DownloadException("No downloadable audio found in HLS manifest", true);
+            }
 
             string videoDash = (VideoSource is DashManifestRawSource dVideoSource) ? dVideoSource.Generate() : null;
             List<DashRepresentation> videoRepresentations = (!string.IsNullOrEmpty(videoDash)) ? DashHelper.GetRepresentations(videoDash) : null;
@@ -349,7 +476,7 @@ namespace Grayjay.ClientServer.Models.Downloads
                 if(AudioSource == null && VideoSource is DashManifestRawSource)
                 {
                     var representationAudio = videoRepresentations?.FirstOrDefault(x => x.MimeType.StartsWith("audio/"));
-                    var mimeTypeAudio = representation?.MimeType;
+                    var mimeTypeAudio = representationAudio?.MimeType;
                     if(representationAudio != null && mimeTypeAudio != null)
                     {
                         AudioFileName = $"{VideoDetails.ID.Value} [unknown].{VideoHelper.AudioContainerToExtension(mimeTypeAudio)}".SanitizeFileName();
@@ -381,7 +508,56 @@ namespace Grayjay.ClientServer.Models.Downloads
 
             List<Task> downloadTasks = new List<Task>();
 
-            if (VideoSourceToUse != null)
+            var combinedUmp = VideoSourceToUse is UMPVideoFormatSource && AudioSourceToUse is UMPAudioFormatSource;
+            if (combinedUmp)
+            {
+                var video = (UMPVideoFormatSource)VideoSourceToUse;
+                var audio = (UMPAudioFormatSource)AudioSourceToUse;
+                lastVideoLength = (long)video.Format.Bitrate / 8 * video.Parent.Duration;
+                lastAudioLength = (long)audio.Format.Bitrate / 8 * audio.Parent.Duration;
+                downloadTasks.Add(StateApp.ThreadPoolDownload.Run(async () =>
+                {
+                    var result = await UmpDownloader.DownloadAsync(SabrStreamSpec.FromSource(video.Parent),
+                        video.Format, VideoFilePath, audio.Format, AudioFilePath, video.Parent.Duration,
+                        GrayjaySettings.Instance.Downloads.GetByteRangeThreadCount(), (role, length, read, speed) =>
+                        {
+                            lock (progressLock)
+                            {
+                                if (role == SabrSession.ROLE_VIDEO)
+                                {
+                                    lastVideoLength = length;
+                                    lastVideoRead = read;
+                                    DownloadSpeedVideo = speed;
+                                    VideoFileSize = length;
+                                }
+                                else
+                                {
+                                    lastAudioLength = length;
+                                    lastAudioRead = read;
+                                    DownloadSpeedAudio = speed;
+                                    AudioFileSize = length;
+                                }
+                                var totalLength = lastVideoLength + lastAudioLength;
+                                if (totalLength > 0)
+                                {
+                                    Progress = (lastVideoRead + lastAudioRead) / (double)totalLength;
+                                    onProgress?.Invoke(Progress);
+                                    OnProgressChanged?.Invoke(this, Progress);
+                                    StateDownloads.NotifyDownload(this);
+                                }
+                            }
+                        }, cancel);
+                    VideoFileSize = result.Video!.Length;
+                    VideoSourceMetaDataOverride = result.Video.ToStreamMetaData();
+                    VideoSourceMimeTypeOverride = video.Format.ContainerMimeType;
+                    AudioFileSize = result.Audio!.Length;
+                    AudioSourceMetaDataOverride = result.Audio.ToStreamMetaData();
+                    AudioSourceMimeTypeOverride = audio.Format.ContainerMimeType;
+                    DownloadSpeedVideo = 0;
+                    DownloadSpeedAudio = 0;
+                }));
+            }
+            else if (VideoSourceToUse != null)
             {
                 Logger.i(nameof(VideoDownload), "Started downloading video");
                 downloadTasks.Add(StateApp.ThreadPoolDownload.Run(async () =>
@@ -409,12 +585,20 @@ namespace Grayjay.ClientServer.Models.Downloads
                         }
                     };
 
-                    if (VideoSourceToUse is DashManifestRawSource dashManifestRawSource)
+                    if (VideoSourceToUse is UMPVideoFormatSource umpVideo)
+                    {
+                        var result = await UmpDownloader.DownloadTrackAsync(SabrStreamSpec.FromSource(umpVideo.Parent), SabrSession.ROLE_VIDEO, umpVideo.Format,
+                            umpVideo.Parent.Duration, VideoFilePath, GrayjaySettings.Instance.Downloads.GetByteRangeThreadCount(), progressCallback, cancel);
+                        VideoFileSize = result.Length;
+                        VideoSourceMetaDataOverride = result.ToStreamMetaData();
+                        VideoSourceMimeTypeOverride = umpVideo.Format.ContainerMimeType;
+                    }
+                    else if (VideoSourceToUse is DashManifestRawSource dashManifestRawSource)
                     {
                         var rep = videoRepresentations.FirstOrDefault(x => x.MimeType.StartsWith("video/"));
                         var repAudio = AudioSourceToUse == null ? videoRepresentations.FirstOrDefault(x => x.MimeType.StartsWith("audio/")) : null;
 
-                        (var length, var metaData) = await DownloadDashRawSource("Video", client, dashManifestRawSource, rep, VideoFilePath, progressCallback, default, repAudio, (repAudio != null) ? AudioFilePath : null);
+                        (var length, var metaData) = await DownloadDashRawSource("Video", client, dashManifestRawSource, rep, VideoFilePath, progressCallback, cancel, repAudio, (repAudio != null) ? AudioFilePath : null);
                         VideoFileSize = length;
                         if (metaData != null)
                             VideoSourceMetaDataOverride = metaData;
@@ -430,19 +614,19 @@ namespace Grayjay.ClientServer.Models.Downloads
                         switch (VideoSource.Container)
                         {
                             case "application/vnd.apple.mpegurl":
-                                await DownloadHLSSource("Video", client, modifier, ((VideoUrlSource)VideoSource).Url, VideoFilePath, progressCallback);
+                                await DownloadHLSSource("Video", client, modifier, ((VideoUrlSource)VideoSource).Url, VideoFilePath, progressCallback, cancel);
                                 break;
                             default:
                                 if (!(VideoSource is VideoUrlSource))
                                     throw new NotImplementedException("Only support video urls for download");
-                                await DownloadSourceFile("Video", client, modifier, ((VideoUrlSource)VideoSource).Url, VideoFilePath, progressCallback);
+                                await DownloadSourceFile("Video", client, modifier, ((VideoUrlSource)VideoSource).Url, VideoFilePath, progressCallback, cancel: cancel);
                                 break;
                         }
                     }
                     DownloadSpeedVideo = 0;
                 }));
             }
-            if (AudioSourceToUse != null)
+            if (AudioSourceToUse != null && !combinedUmp)
             {
                 Logger.i(nameof(VideoDownload), "Started downloading audio");
                 downloadTasks.Add(StateApp.ThreadPoolDownload.Run(async () =>
@@ -470,11 +654,19 @@ namespace Grayjay.ClientServer.Models.Downloads
                         }
                     };
 
-                    if (AudioSourceToUse is DashManifestRawAudioSource dashManifestRawSource)
+                    if (AudioSourceToUse is UMPAudioFormatSource umpAudio)
+                    {
+                        var result = await UmpDownloader.DownloadTrackAsync(SabrStreamSpec.FromSource(umpAudio.Parent), SabrSession.ROLE_AUDIO, umpAudio.Format,
+                            umpAudio.Parent.Duration, AudioFilePath, GrayjaySettings.Instance.Downloads.GetByteRangeThreadCount(), progressCallback, cancel);
+                        AudioFileSize = result.Length;
+                        AudioSourceMetaDataOverride = result.ToStreamMetaData();
+                        AudioSourceMimeTypeOverride = umpAudio.Format.ContainerMimeType;
+                    }
+                    else if (AudioSourceToUse is DashManifestRawAudioSource dashManifestRawSource)
                     {
                         var rep = audioRepresentations.FirstOrDefault();
 
-                        (var length, var metaData) = await DownloadDashRawSource("Audio", client, dashManifestRawSource, rep, AudioFilePath, progressCallback);
+                        (var length, var metaData) = await DownloadDashRawSource("Audio", client, dashManifestRawSource, rep, AudioFilePath, progressCallback, cancel);
                         AudioFileSize = length;
                         if (metaData != null)
                             AudioSourceMetaDataOverride = metaData;
@@ -490,15 +682,15 @@ namespace Grayjay.ClientServer.Models.Downloads
                         switch (AudioSourceToUse.Container)
                         {
                             case "application/vnd.apple.mpegurl":
-                                if (AudioSourceToUse is HLSVariantAudioUrlSource)
-                                    await DownloadHLSSource("Audio", client, modifier, ((AudioUrlSource)AudioSourceToUse).Url, AudioFilePath, progressCallback);
+                                if (AudioSourceToUse is AudioUrlSource)
+                                    await DownloadHLSSource("Audio", client, modifier, ((AudioUrlSource)AudioSourceToUse).Url, AudioFilePath, progressCallback, cancel);
                                 else
                                     throw new NotImplementedException();
                                 break;
                             default:
                                 if (!(AudioSourceToUse is AudioUrlSource))
                                     throw new NotImplementedException("Only support audio urls for download");
-                                await DownloadSourceFile("Audio", client, modifier, ((AudioUrlSource)AudioSourceToUse).Url, AudioFilePath, progressCallback);
+                                await DownloadSourceFile("Audio", client, modifier, ((AudioUrlSource)AudioSourceToUse).Url, AudioFilePath, progressCallback, cancel: cancel);
                                 break;
                         }
                     }
@@ -518,10 +710,11 @@ namespace Grayjay.ClientServer.Models.Downloads
                             File.WriteAllText(SubtitleFilePath, File.ReadAllText(uri.AbsolutePath));
                         else
                         {
-                            var resp = client.GET(SubtitleSource.Url, new Engine.Models.HttpHeaders());
+                            var resp = ModifierHttp.GetBytes(client, SubtitleSource.Url, cancel: cancel, readIdleTimeout: ReadIdleTimeout);
                             if (!resp.IsOk)
                                 throw new Exception("Failed to download subtitles.");
-                            File.WriteAllText(SubtitleFilePath, resp.Body.AsString());
+                            using var subtitleReader = new StreamReader(new MemoryStream(resp.Bytes));
+                            File.WriteAllText(SubtitleFilePath, subtitleReader.ReadToEnd());
                         }
                     }
                 }));
@@ -530,8 +723,8 @@ namespace Grayjay.ClientServer.Models.Downloads
             bool wasSuccesful = false;
             try
             {
-                foreach (var task in downloadTasks)
-                    await task;
+                await Task.WhenAll(downloadTasks);
+                cancel.ThrowIfCancellationRequested();
                 wasSuccesful = true;
             }
             catch (Exception ex)
@@ -592,12 +785,12 @@ namespace Grayjay.ClientServer.Models.Downloads
                         Logger.i(nameof(VideoDownload), $"Download {Video.Name} ByteRange Parallel ({concurrency})");
                         sourceLength = long.Parse(head.Headers["content-length"]);
                         onProgress?.Invoke(sourceLength, 0, 0);
-                        await DownloadSourceRanges(client, modifier, stream, url, sourceLength, 1024 * 512, concurrency, onProgress);
+                        await DownloadSourceRanges(client, modifier, stream, url, sourceLength, 1024 * 512, concurrency, onProgress, cancel);
                     }
                     else
                     {
                         Logger.i(nameof(VideoDownload), $"Download {Video.Name} Sequentially");
-                        sourceLength = DownloadSourceSequential(client, modifier, stream, url, onProgress);
+                        sourceLength = DownloadSourceSequential(client, modifier, stream, url, onProgress, cancel);
                     }
                 }
             }
@@ -610,54 +803,100 @@ namespace Grayjay.ClientServer.Models.Downloads
 
         }
 
-        private long DownloadSourceSequential(ManagedHttpClient client, IRequestModifier? modifier, Stream fileStream, string url, Action<long, long, long> onProgress)
+        private long DownloadSourceSequential(ManagedHttpClient client, IRequestModifier? modifier, Stream fileStream, string url, Action<long, long, long> onProgress, CancellationToken cancel = default)
         {
             DateTime lastProgressNotify = DateTime.Now;
             int progressNotifyInterval = 500;
 
             SpeedMonitor speedMonitor = new SpeedMonitor(TimeSpan.FromSeconds(5));
 
-            long lastSpeed = 0;
-            var res = ModifierHttp.GetStream(client, url, modifier);
-            if (!res.IsOk)
-                throw new InvalidDataException($"Failed to download source. Web[{res.Code}] Error");
-            if (res.Stream == Stream.Null)
-                throw new InvalidDataException($"Failed to download source. Web[{res.Code}] No response");
+            long totalRead = 0;
+            long sourceLength = 0;
+            long fileStart = fileStream.CanSeek ? fileStream.Position : 0;
+            byte[] buffer = new byte[4096];
+            const int maxRetries = 5;
 
-            var sourceLength = res.ContentLength;
-            using (var sourceStream = res.Stream)
+            for (int attempt = 0; ; attempt++)
             {
-                long totalRead = 0;
-                int read = 0;
-                byte[] buffer = new byte[4096];
+                cancel.ThrowIfCancellationRequested();
+                var headers = new Engine.Models.HttpHeaders();
+                if (totalRead > 0)
+                    headers["Range"] = $"bytes={totalRead}-";
 
-                do
+                try
                 {
-                    read = sourceStream.Read(buffer);
-                    if (read <= 0)
-                        break;
-                    fileStream.Write(buffer, 0, read);
+                    var res = ModifierHttp.GetStream(client, url, modifier, headers, cancel, ReadIdleTimeout);
+                    using var sourceStream = res.Stream;
+                    if (!res.IsOk)
+                        throw new InvalidDataException($"Failed to download source. Web[{res.Code}] Error");
+                    if (sourceStream == Stream.Null)
+                        throw new InvalidDataException($"Failed to download source. Web[{res.Code}] No response");
 
-
-                    totalRead += read;
-                    speedMonitor.Activity(read);
-                    if (DateTime.Now.Subtract(lastProgressNotify).TotalMilliseconds > progressNotifyInterval)
+                    if (res.Code == 206)
                     {
-                        lastProgressNotify = DateTime.Now;
-                        lastSpeed = speedMonitor.GetCurrentSpeed();
-                        onProgress?.Invoke(sourceLength, totalRead, lastSpeed);
+                        if (!System.Net.Http.Headers.ContentRangeHeaderValue.TryParse(res.Headers?["Content-Range"], out var range)
+                            || !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase)
+                            || !range.HasRange || !range.HasLength || range.From != totalRead
+                            || range.To != range.Length - 1
+                            || (sourceLength > 0 && sourceLength != range.Length))
+                            throw new InvalidDataException("Invalid Content-Range when resuming download");
+                        sourceLength = range.Length.Value;
+                    }
+                    else
+                    {
+                        // A server may ignore Range. Start this source again instead of appending duplicate bytes.
+                        if (totalRead > 0)
+                        {
+                            fileStream.Position = fileStart;
+                            fileStream.SetLength(fileStart);
+                            totalRead = 0;
+                        }
+                        sourceLength = res.ContentLength;
                     }
 
-                    if (IsCancelled)
-                        throw new OperationCanceledException("Cancelled");
+                    while (true)
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                        int read;
+                        try
+                        {
+                            read = sourceStream.Read(buffer);
+                        }
+                        catch (IOException ex)
+                        {
+                            throw new HttpRequestException("Source response interrupted", ex);
+                        }
+                        if (read == 0)
+                            break;
+                        if (sourceLength > 0 && totalRead + read > sourceLength)
+                            throw new InvalidDataException("Source response exceeds its declared length");
+                        fileStream.Write(buffer, 0, read);
+                        totalRead += read;
+                        speedMonitor.Activity(read);
+                        if (DateTime.Now.Subtract(lastProgressNotify).TotalMilliseconds > progressNotifyInterval)
+                        {
+                            lastProgressNotify = DateTime.Now;
+                            onProgress?.Invoke(sourceLength, totalRead, speedMonitor.GetCurrentSpeed());
+                        }
+                    }
+                    if (sourceLength > 0 && totalRead != sourceLength)
+                        throw new HttpRequestException($"Source response ended prematurely ({totalRead}/{sourceLength} bytes)");
+                    onProgress?.Invoke(totalRead, totalRead, speedMonitor.GetCurrentSpeed());
+                    return totalRead;
                 }
-                while (read > 0);
-
-                lastSpeed = 0;
-                onProgress?.Invoke(sourceLength, totalRead, speedMonitor.GetCurrentSpeed());
+                catch (Exception ex) when (ex is HttpRequestException ||
+                    (ex is AggregateException aggregate && aggregate.Flatten().InnerExceptions.All(e => e is HttpRequestException)))
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    if (attempt >= maxRetries || !fileStream.CanSeek)
+                        throw;
+                    Logger.w(nameof(VideoDownload), $"Source response interrupted; retry {attempt + 1}/{maxRetries} from byte {totalRead}");
+                    if (cancel.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(200 * (attempt + 1))))
+                        cancel.ThrowIfCancellationRequested();
+                }
             }
-            return sourceLength;
         }
+
         private async Task DownloadSourceRanges(ManagedHttpClient client, IRequestModifier? modifier, Stream fileStream, string url, long sourceLength, int rangeSize, int concurrency, Action<long, long, long> onProgress, CancellationToken cancel = default)
         {
             DateTime lastProgressNotify = DateTime.Now;
@@ -703,8 +942,7 @@ namespace Grayjay.ClientServer.Models.Downloads
                     lastProgressCount++;
                 }
 
-                if (IsCancelled)
-                    throw new OperationCanceledException("Cancelled", null);
+                cancel.ThrowIfCancellationRequested();
             }
             onProgress?.Invoke(sourceLength, totalRead, 0);
         }
@@ -723,7 +961,7 @@ namespace Grayjay.ClientServer.Models.Downloads
 
                 tasks.Add(StateApp.ThreadPoolDownload.Run(() =>
                 {
-                    return RequestByteRange(client, modifier, url, rangeStart, rangeEnd);
+                    return RequestByteRange(client, modifier, url, rangeStart, rangeEnd, cancel);
                 }, cancel));
                 readPosition = rangeEnd + 1;
             }
@@ -732,27 +970,46 @@ namespace Grayjay.ClientServer.Models.Downloads
                 items[i] = await tasks[i];
             return items;
         }
-        private (byte[] data, long start, long end) RequestByteRange(ManagedHttpClient client, IRequestModifier? modifier, string url, long rangeStart, long rangeEnd)
+        private (byte[] data, long start, long end) RequestByteRange(ManagedHttpClient client, IRequestModifier? modifier, string url, long rangeStart, long rangeEnd, CancellationToken cancel = default)
         {
             var toRead = rangeEnd - rangeStart;
             var headers = new Engine.Models.HttpHeaders() { { "range", $"bytes={rangeStart}-{rangeEnd}" } };
 
+            void Wait(int milliseconds)
+            {
+                if (cancel.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(milliseconds)))
+                    cancel.ThrowIfCancellationRequested();
+            }
+            void WaitBeforeRetry(int attempt)
+            {
+                switch (attempt)
+                {
+                    case 2: Wait(2000 + (int)(Random.Shared.NextDouble() * 300)); break;
+                    case 3: Wait(3000 + (int)(Random.Shared.NextDouble() * 300)); break;
+                    default: Wait(1000 + (int)(Random.Shared.NextDouble() * 300)); break;
+                }
+            }
+
             BytesResult r = default;
             for (int i = 0; i <= 5; i++)
             {
-                r = ModifierHttp.GetBytes(client, url, modifier, headers);
+                try
+                {
+                    r = ModifierHttp.GetBytes(client, url, modifier, headers, cancel: cancel, readIdleTimeout: ReadIdleTimeout);
+                }
+                catch (IOException ex) when (i < 4 && !cancel.IsCancellationRequested)
+                {
+                    Logger.w(nameof(VideoDownload), $"Range request read failed ({ex.Message}) retrying");
+                    WaitBeforeRetry(i);
+                    continue;
+                }
 
                 if (!r.IsOk)
                 {
                     if (i < 4)
                     {
                         Logger.w(nameof(VideoDownload), $"Range request failed code [{r.Code}] retrying");
-                        switch (i)
-                        {
-                            case 2: Thread.Sleep(2000 + (int)(Random.Shared.NextDouble() * 300)); break;
-                            case 3: Thread.Sleep(3000 + (int)(Random.Shared.NextDouble() * 300)); break;
-                            default: Thread.Sleep(1000 + (int)(Random.Shared.NextDouble() * 300)); break;
-                        }
+                        WaitBeforeRetry(i);
                         continue;
                     }
                     throw new InvalidDataException($"Range request failed Code [{r.Code}]");
@@ -768,7 +1025,7 @@ namespace Grayjay.ClientServer.Models.Downloads
             if (data.LongLength < toRead)
                 throw new InvalidDataException($"Byte-Range request attempted to provide less ({data.LongLength} < {toRead})");
 
-            Thread.Sleep(300);
+            Wait(300);
             return (data, rangeStart, rangeEnd);
         }
 
@@ -840,7 +1097,7 @@ namespace Grayjay.ClientServer.Models.Downloads
                             segRead = data.Length;
                         }
                         else
-                            segRead = (int)DownloadSourceSequential(client, modifier, stream, rep.InitializationUrl, onProgress);
+                            segRead = (int)DownloadSourceSequential(client, modifier, stream, rep.InitializationUrl, onProgress, cancel);
                         read += segRead;
                         segmentsDownloadedCount++;
                         speedmeter.Activity(read);
@@ -857,7 +1114,7 @@ namespace Grayjay.ClientServer.Models.Downloads
                             segRead = data.Length;
                         }
                         else
-                            segRead = (int)DownloadSourceSequential(client, modifier, streamAudio, repAudio.InitializationUrl, onProgress);
+                            segRead = (int)DownloadSourceSequential(client, modifier, streamAudio, repAudio.InitializationUrl, onProgress, cancel);
                         readAudio += segRead;
                         segmentsDownloadedCount++;
                         speedmeter.Activity(readAudio);
@@ -866,6 +1123,8 @@ namespace Grayjay.ClientServer.Models.Downloads
                     }
                     for (int i = 0; i < rep.Segments.Count; i++)
                     {
+                        cancel.ThrowIfCancellationRequested();
+
                         bool isLast = i == rep.Segments.Count - 1;
                         var segment = rep.Segments[i];
                         int segRead = 0;
@@ -876,7 +1135,7 @@ namespace Grayjay.ClientServer.Models.Downloads
                             segRead = data.Length;
                         }
                         else
-                            segRead = (int)DownloadSourceSequential(client, modifier, stream, segment.Url, onProgress);
+                            segRead = (int)DownloadSourceSequential(client, modifier, stream, segment.Url, onProgress, cancel);
                         read += segRead;
                         speedmeter.Activity(segRead);
 
@@ -893,6 +1152,8 @@ namespace Grayjay.ClientServer.Models.Downloads
 
                         foreach(var segmentAudio in audioToDownload)
                         {
+                            cancel.ThrowIfCancellationRequested();
+
                             int segReadAudio = 0;
                             if (executor != null)
                             {
@@ -901,7 +1162,7 @@ namespace Grayjay.ClientServer.Models.Downloads
                                 segReadAudio = data.Length;
                             }
                             else
-                                segReadAudio = (int)DownloadSourceSequential(client, modifier, stream, segment.Url, onProgress);
+                                segReadAudio = (int)DownloadSourceSequential(client, modifier, streamAudio, segmentAudio.Url, onProgress, cancel);
                             readAudio += segReadAudio;
                             speedmeter.Activity(segReadAudio);
 
@@ -953,16 +1214,15 @@ namespace Grayjay.ClientServer.Models.Downloads
             if (segmentFiles == null || segmentFiles.Count == 0)
                 throw new ArgumentException("segmentFiles must not be empty", nameof(segmentFiles));
 
-            var concatInput = "concat:" + string.Join("|", segmentFiles.Select(x => x.FullName));
-
             var args = new string[]
             {
-                "-i", concatInput,
+                "-y",
+                "-i", "pipe:0",
                 "-c", "copy",
                 targetPath
             };
 
-            if (FFMPEG.ExecuteSafe(args, true) != 0)
+            if (FFMPEG.ExecuteSafeWithInputFiles(args, segmentFiles) != 0)
                 throw new InvalidDataException("Transcoding failed");
         }
 
@@ -985,11 +1245,24 @@ namespace Grayjay.ClientServer.Models.Downloads
                     }
                 }
 
-                var res = ModifierHttp.GetBytes(httpClient, url, modifier, h);
-                if (!res.IsOk)
-                    throw new InvalidDataException($"Failed to download HLS resource ({url}): HTTP {res.Code}");
+                const int maxAttempts = 3;
+                for (int attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        var res = ModifierHttp.GetBytes(httpClient, url, modifier, h, cancel: cancel, readIdleTimeout: ReadIdleTimeout);
+                        if (!res.IsOk)
+                            throw new InvalidDataException($"Failed to download HLS resource ({url}): HTTP {res.Code}");
 
-                return res.Bytes;
+                        return res.Bytes;
+                    }
+                    catch (IOException ex) when (attempt < maxAttempts && !cancel.IsCancellationRequested)
+                    {
+                        Logger.w(nameof(VideoDownload), $"HLS resource read failed ({ex.Message}); retry {attempt}/{maxAttempts - 1}");
+                        if (cancel.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(200 * attempt)))
+                            cancel.ThrowIfCancellationRequested();
+                    }
+                }
             }
 
             static byte[] HexToBytes(string hex)
@@ -1040,32 +1313,31 @@ namespace Grayjay.ClientServer.Models.Downloads
             }
 
             long downloadedTotalLength = 0;
-            var vp = ModifierHttp.GetBytes(client, hlsUrl, modifier);
+            var vp = ModifierHttp.GetBytes(client, hlsUrl, modifier, cancel: cancel, readIdleTimeout: ReadIdleTimeout);
             if (!vp.IsOk)
                 throw new InvalidDataException("Failed to get variant playlist: " + vp.Code);
 
             string vpContent = Encoding.UTF8.GetString(vp.Bytes);
             var variantPlaylist = HLS.ParseVariantPlaylist(vpContent, vp.FinalUrl);
-            var decryption = variantPlaylist.Decryption;
-            bool useDecryption = decryption != null && decryption.IsEncrypted;
-            byte[]? keyBytes = null;
-            byte[]? staticIvBytes = null;
+            var unsupportedKey = variantPlaylist.FindUnsupportedKey();
+            if (unsupportedKey != null)
+                throw new NotSupportedException($"HLS decryption method '{unsupportedKey.Method}' with KEYFORMAT '{unsupportedKey.KeyFormat ?? "identity"}' is not supported.");
 
-            if (useDecryption)
+            var keyCache = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            byte[] GetKeyBytes(HLS.DecryptionInfo key)
             {
-                if (!string.Equals(decryption!.Method, "AES-128", StringComparison.OrdinalIgnoreCase))
-                    throw new NotSupportedException($"HLS decryption method '{decryption.Method}' is not supported.");
-
-                if (string.IsNullOrEmpty(decryption.KeyUrl))
+                if (string.IsNullOrEmpty(key.KeyUrl))
                     throw new InvalidDataException("Encrypted HLS playlist without key URI is not supported.");
 
-                var key = ModifierHttp.GetBytes(client, decryption.KeyUrl, modifier);
-                if (!key.IsOk)
-                    throw new InvalidDataException("Failed to download AES-128 key: " + key.Code);
+                if (keyCache.TryGetValue(key.KeyUrl, out var cachedKeyBytes))
+                    return cachedKeyBytes;
 
-                keyBytes = key.Bytes;
-                if (!string.IsNullOrEmpty(decryption.IV))
-                    staticIvBytes = HexToBytes(decryption.IV);
+                var keyResponse = ModifierHttp.GetBytes(client, key.KeyUrl, modifier, cancel: cancel, readIdleTimeout: ReadIdleTimeout);
+                if (!keyResponse.IsOk)
+                    throw new InvalidDataException("Failed to download AES-128 key: " + keyResponse.Code);
+
+                keyCache[key.KeyUrl] = keyResponse.Bytes;
+                return keyResponse.Bytes;
             }
 
             long mediaSequence = variantPlaylist.MediaSequence ?? 0;
@@ -1105,15 +1377,13 @@ namespace Grayjay.ClientServer.Models.Downloads
 
                     byte[] mapBytes = DownloadBytes(client, variantPlaylist.MapUrl, mapRangeStart, mapRangeLength);
 
-                    if (useDecryption)
+                    var mapKey = variantPlaylist.GetMapDecryption();
+                    if (mapKey != null)
                     {
-                        if (keyBytes == null)
-                            throw new InvalidDataException("Decryption key bytes are missing.");
-
-                        if (staticIvBytes == null)
+                        if (string.IsNullOrEmpty(mapKey.IV))
                             throw new NotSupportedException("Encrypted EXT-X-MAP without explicit IV is not supported.");
 
-                        mapBytes = DecryptAes128Cbc(mapBytes, keyBytes, staticIvBytes);
+                        mapBytes = DecryptAes128Cbc(mapBytes, GetKeyBytes(mapKey), HexToBytes(mapKey.IV));
                     }
 
                     if (mapBytes.LongLength > int.MaxValue)
@@ -1160,23 +1430,14 @@ namespace Grayjay.ClientServer.Models.Downloads
                     }
 
                     byte[] segmentBytes = DownloadBytes(client, seg.Uri, rangeStart, rangeLength);
-                    if (useDecryption)
+                    var segmentKey = variantPlaylist.GetSegmentDecryption(seg);
+                    if (segmentKey != null)
                     {
-                        if (keyBytes == null)
-                            throw new InvalidDataException("Decryption key bytes are missing.");
+                        byte[] ivBytes = !string.IsNullOrEmpty(segmentKey.IV)
+                            ? HexToBytes(segmentKey.IV)
+                            : BuildSequenceIv(mediaSequence + mediaSegmentIndex);
 
-                        byte[] ivBytes;
-                        if (staticIvBytes != null)
-                        {
-                            ivBytes = staticIvBytes;
-                        }
-                        else
-                        {
-                            long sequenceNumber = mediaSequence + mediaSegmentIndex;
-                            ivBytes = BuildSequenceIv(sequenceNumber);
-                        }
-
-                        segmentBytes = DecryptAes128Cbc(segmentBytes, keyBytes, ivBytes);
+                        segmentBytes = DecryptAes128Cbc(segmentBytes, GetKeyBytes(segmentKey), ivBytes);
                     }
 
                     var segmentLength = segmentBytes.LongLength;
@@ -1266,6 +1527,16 @@ namespace Grayjay.ClientServer.Models.Downloads
 
             //TODO: Save stream metadata video?
             //TODO: Save stream metadata audio?
+
+            if (localVideoSource != null && (localVideoSource.Container == "video/mp4" || localVideoSource.Container == "video/webm")
+                && (localVideoSource.MetaData == null || localAudioSource is { MetaData: null }))
+            {
+                try { LocalDash.PrepareDownload(localVideoSource, localAudioSource); }
+                catch (Exception ex)
+                {
+                    Logger.w(nameof(VideoDownload), "Could not prepare the downloaded DASH cache", ex);
+                }
+            }
 
             if (existing != null)
             {
