@@ -2,6 +2,7 @@
 using Grayjay.ClientServer.Database;
 using Grayjay.ClientServer.Database.Indexes;
 using Grayjay.ClientServer.Models.Subscriptions;
+using Grayjay.ClientServer.Subscriptions;
 using Grayjay.ClientServer.Store;
 using Grayjay.Desktop.POC;
 using Grayjay.Desktop.POC.Port.States;
@@ -42,11 +43,31 @@ namespace Grayjay.ClientServer.States
             ScheduleSubscriptionFeedSnapshot();
         }
 
+        public static bool HasActivePluginForSubscription(Subscription subscription, IReadOnlySet<string> enabledPluginIds, Func<string, bool> urlFallback)
+        {
+            var channelUrl = subscription?.Channel?.Url;
+            if (string.IsNullOrWhiteSpace(channelUrl))
+                return false;
+
+            var pluginId = subscription?.Channel?.ID?.PluginID;
+            if (!string.IsNullOrWhiteSpace(pluginId))
+                return enabledPluginIds.Contains(pluginId);
+
+            return urlFallback(channelUrl);
+        }
+
+        private static HashSet<string> GetEnabledPluginIds()
+            => StatePlatform.GetEnabledClients()
+                .Select(client => client.ID)
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .ToHashSet(StringComparer.Ordinal);
+
         public static List<PlatformVideo> GetSubscriptionFeedSnapshot()
         {
+            var enabledPluginIds = GetEnabledPluginIds();
             var activeChannelUrls = StateSubscriptions.GetSubscriptions()
+                .Where(subscription => HasActivePluginForSubscription(subscription, enabledPluginIds, StatePlatform.HasChannelClientFor))
                 .Select(subscription => subscription.Channel.Url)
-                .Where(StatePlatform.HasChannelClientFor)
                 .ToArray();
             var videos = _subscriptionFeedSnapshot.Read(activeChannelUrls);
             if (videos.Count == 0)
@@ -77,8 +98,10 @@ namespace Grayjay.ClientServer.States
         {
             Logger.i(TAG, "Subscriptions CachePager get subscriptions");
             var subs = StateSubscriptions.GetSubscriptions();
+            var enabledPluginIds = GetEnabledPluginIds();
             Logger.i(TAG, "Subscriptions CachePager polycentric urls");
             var allUrls = subs
+                .Where(sub => HasActivePluginForSubscription(sub, enabledPluginIds, StatePlatform.HasChannelClientFor))
                 .Select(sub =>
                 {
                     var otherUrls = new List<string>();//PolycentricCache.Instance.GetCachedProfile(sub.Channel.Url)?.Profile?.OwnedClaims?.Select(c => c.Claim.ResolveChannelUrl()).Where(url => url != null).Select(url => url!).ToList() ?? new List<string>();
@@ -86,7 +109,6 @@ namespace Grayjay.ClientServer.States
                 })
                 .SelectMany(urls => urls)
                 .Distinct()
-                .Where(url => StatePlatform.HasChannelClientFor(url))
                 .ToList();
 
             Logger.i(TAG, "Subscriptions CachePager get pagers");

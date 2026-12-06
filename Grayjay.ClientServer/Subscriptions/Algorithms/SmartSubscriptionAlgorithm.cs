@@ -18,11 +18,26 @@ namespace Grayjay.ClientServer.Subscriptions.Algorithms
 
         public override List<SubscriptionTask> GetSubscriptionTasks(Dictionary<Subscription, List<string>> subs)
         {
+            var enabledById = StatePlatform.GetEnabledClients()
+                .Where(c => !string.IsNullOrWhiteSpace(c.ID))
+                .GroupBy(c => c.ID, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+
             var allTasks = subs.SelectMany(entry =>
             {
                 var sub = entry.Key;
                 var allPlatforms = entry.Value
-                    .Select(url => new { Url = url, Client = StatePlatform.GetChannelClientOrNull(url) })
+                    .Select(url =>
+                    {
+                        GrayjayPlugin client = null;
+                        if (string.Equals(url, sub.Channel?.Url, StringComparison.Ordinal) &&
+                            !string.IsNullOrWhiteSpace(sub.Channel?.ID?.PluginID))
+                        {
+                            enabledById.TryGetValue(sub.Channel.ID.PluginID, out client);
+                        }
+                        client ??= StatePlatform.GetChannelClientOrNull(url);
+                        return new { Url = url, Client = client };
+                    })
                     .Where(pair => pair.Client is GrayjayPlugin)
                     .ToDictionary(pair => pair.Url, pair => pair.Client);
 

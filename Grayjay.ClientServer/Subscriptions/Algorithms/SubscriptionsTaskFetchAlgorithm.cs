@@ -316,7 +316,7 @@ namespace Grayjay.ClientServer.Subscriptions.Algorithms
                             {
                                 finished++;
                                 SetProgress(finished, forkTasks.Count);
-                                if (!cachedChannels.Contains(task.Url))
+                                if (cachedChannels.Contains(task.Url))
                                 {
                                     return new SubscriptionTaskResult(task, null, null);
                                 }
@@ -409,7 +409,7 @@ namespace Grayjay.ClientServer.Subscriptions.Algorithms
                             {
                                 finished++;
                                 SetProgress(finished, forkTasks.Count);
-                                if (!cachedChannels.Contains(task.Url))
+                                if (cachedChannels.Contains(task.Url))
                                 {
                                     source.SetResult(new SubscriptionTaskResult(task, null, null));
                                     return;

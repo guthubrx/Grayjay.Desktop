@@ -29,9 +29,9 @@ namespace Grayjay.ClientServer.Controllers
         }
 
         [HttpPost]
-        public ActionResult PersistSet(string key, [FromBody] JsonNode value)
+        public ActionResult PersistSet(string key, [FromBody] JsonNode? value)
         {
-            _uiPersistence.SetValue(key, value.ToString());
+            _uiPersistence.SetValue(key, value?.ToString() ?? "null");
             _uiPersistence.SaveThis();
             return Ok();
         }
