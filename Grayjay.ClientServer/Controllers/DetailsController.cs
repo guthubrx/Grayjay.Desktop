@@ -452,7 +452,9 @@ namespace Grayjay.ClientServer.Controllers
             public ProxySettings? CachedDashProxySettings = null;
             public Task<string>? CachedDashTask = null;
 
-            //TODO: Either remove static or include window id somehow for cleanup.
+            public const int MaxModifiers = 512;
+            private static readonly object _modifierOrderLock = new object();
+            private static readonly Queue<string> _modifierOrder = new Queue<string>();
             public static ConcurrentDictionary<string, IRequestModifier> Modifiers = new ConcurrentDictionary<string, IRequestModifier>();
 
             public RefPager<PlatformComment> CommentPager { get; set; }
@@ -464,8 +466,23 @@ namespace Grayjay.ClientServer.Controllers
             public string RegisterModifier(IRequestModifier modifier)
             {
                 var id = Guid.NewGuid().ToString();
-                Modifiers.AddOrUpdate(id, modifier, (a,b)=>modifier);
+                TrackModifier(id, modifier);
                 return id;
+            }
+
+            public static void TrackModifier(string id, IRequestModifier modifier)
+            {
+                Modifiers.AddOrUpdate(id, modifier, (a, b) => modifier);
+                lock (_modifierOrderLock)
+                {
+                    _modifierOrder.Enqueue(id);
+                    while (Modifiers.Count > MaxModifiers && _modifierOrder.Count > 0)
+                    {
+                        var oldest = _modifierOrder.Dequeue();
+                        if (oldest != id)
+                            Modifiers.TryRemove(oldest, out _);
+                    }
+                }
             }
 
             // Bumped by ClearCachedDash, so a request started before a video change cannot write into the next video's state.
@@ -1483,7 +1500,7 @@ namespace Grayjay.ClientServer.Controllers
             var baseUri = GetBaseUri(state, proxySettings);
             var modifierId = modifier != null ? ProxyController.GetOrCreateModifierId(state, modifier, finalUrl) : null;
             if (modifierId != null)
-                DetailsState.Modifiers[modifierId] = modifier!;
+                DetailsState.TrackModifier(modifierId, modifier!);
 
             var document = XDocument.Load(new MemoryStream(res.Bytes));
             var root = document.Root ?? throw new InvalidDataException("Invalid DASH manifest");

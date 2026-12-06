@@ -7,11 +7,16 @@ namespace Grayjay.ClientServer.Proxy
 {
     public class HttpProxy : IDisposable
     {
+        public const int MaxEntries = 2048;
+
         private readonly ConcurrentDictionary<Guid, HttpProxyRegistryEntry> _entries = new ConcurrentDictionary<Guid, HttpProxyRegistryEntry>();
+        private readonly object _entryOrderLock = new object();
+        private readonly Queue<Guid> _entryOrder = new Queue<Guid>();
         private readonly TcpListener _listener;
         private readonly List<HttpProxySession> _sessions = new List<HttpProxySession>();
         private CancellationTokenSource? _cancellationTokenSource = null;
         public IPEndPoint LocalEndPoint => (IPEndPoint)_listener.LocalEndpoint;
+        public int EntryCount => _entries.Count;
 
         public HttpProxy(IPEndPoint localEndPoint)
         {
@@ -28,12 +33,23 @@ namespace Grayjay.ClientServer.Proxy
             var id = Guid.NewGuid();
             entry.Id = id;
             _entries.AddOrUpdate(id, entry, (i, e) => entry);
+            lock (_entryOrderLock)
+            {
+                _entryOrder.Enqueue(id);
+                while (_entries.Count > MaxEntries && _entryOrder.Count > 0)
+                {
+                    var oldest = _entryOrder.Dequeue();
+                    if (oldest != id)
+                        _entries.TryRemove(oldest, out _);
+                }
+            }
             return $"http://{(localAddress ?? LocalEndPoint.Address).ToUrlAddress()}:{LocalEndPoint.Port}/{id}";
         }
         public void Remove(Guid id)
         {
             _entries.Remove(id, out _);
         }
+        public bool Contains(Guid id) => _entries.ContainsKey(id);
 
         public void Start()
         {

@@ -24,8 +24,23 @@ namespace Grayjay.ClientServer.Controllers
     [Route("[controller]/[action]")]
     public class ProxyController: ControllerBase
     {
+        private const int MaxCachedModifierIds = 512;
+        private const int MaxCachedHlsProxies = 2048;
+
+        private static readonly HttpClient SharedHttpClient = new(new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            AllowAutoRedirect = true
+        })
+        {
+            Timeout = TimeSpan.FromSeconds(30)
+        };
+
         private static readonly ConcurrentDictionary<string, string> ModifierIdCache = new();
-        private static readonly Dictionary<(string? modifierId, string url), string> ExistingHlsProxies = new();
+        private static readonly object ModifierIdCacheOrderLock = new();
+        private static readonly Queue<string> ModifierIdCacheOrder = new();
+        private static readonly Dictionary<(string? modifierId, string url), (string ProxiedUri, Guid EntryId)> ExistingHlsProxies = new();
+        private static readonly Queue<(string? modifierId, string url)> ExistingHlsProxyOrder = new();
 
         public class DashRelativeProxyEntry
         {
@@ -177,20 +192,16 @@ namespace Grayjay.ClientServer.Controllers
                 throw new BadHttpRequestException("Missing url");
             url.IsHttpUrlOrThrow();
 
-            using (HttpClient client = new HttpClient())
-            {
-                var result = await client.GetAsync(url);
-                if (result.StatusCode != HttpStatusCode.OK)
-                    return StatusCode((int)result.StatusCode);
+            using var result = await SharedHttpClient.GetAsync(url, HttpContext.RequestAborted);
+            if (result.StatusCode != HttpStatusCode.OK)
+                return StatusCode((int)result.StatusCode);
 
-                //if (!result.Content.Headers.ContentType.MediaType.StartsWith("image/"))
-                //    return BadRequest("Only allowed images");
+            foreach (var header in result.Content.Headers)
+                Response.Headers.TryAdd(header.Key, new StringValues(header.Value.ToArray()));
 
-                foreach (var header in result.Content.Headers)
-                    Response.Headers.Add(header.Key, new StringValues(header.Value.ToArray()));
-
-                return new FileStreamResult(await result.Content.ReadAsStreamAsync(), result.Content.Headers.ContentType.MediaType);
-            }
+            var bytes = await result.Content.ReadAsByteArrayAsync(HttpContext.RequestAborted);
+            var contentType = result.Content.Headers.ContentType?.MediaType ?? "application/octet-stream";
+            return File(bytes, contentType);
         }
 
         [HttpGet]
@@ -238,8 +249,7 @@ namespace Grayjay.ClientServer.Controllers
                 return File(res.Bytes, contentType);
             }
 
-            using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = true });
-            bytes = await client.GetByteArrayAsync(uri);
+            bytes = await SharedHttpClient.GetByteArrayAsync(uri, HttpContext.RequestAborted);
             return File(bytes, contentType);
         }
 
@@ -319,11 +329,22 @@ namespace Grayjay.ClientServer.Controllers
                 return null;
 
             var key = $"{state.WindowID}|{modifier.GetType().FullName}|{finalHlsUrl}";
+            if (ModifierIdCache.TryGetValue(key, out var existingId) && DetailsState.Modifiers.ContainsKey(existingId))
+                return existingId;
 
-            return ModifierIdCache.GetOrAdd(key, _ =>
+            var newId = state.DetailsState.RegisterModifier(modifier);
+            ModifierIdCache[key] = newId;
+            lock (ModifierIdCacheOrderLock)
             {
-                return state.DetailsState.RegisterModifier(modifier);
-            });
+                ModifierIdCacheOrder.Enqueue(key);
+                while (ModifierIdCache.Count > MaxCachedModifierIds && ModifierIdCacheOrder.Count > 0)
+                {
+                    var oldestKey = ModifierIdCacheOrder.Dequeue();
+                    if (oldestKey != key)
+                        ModifierIdCache.TryRemove(oldestKey, out _);
+                }
+            }
+            return newId;
         }
 
         public static async Task<Parsers.HLS.IHLSPlaylist> GenerateProxiedHLS(string hlsUrl, bool proxyMedia, string baseUri, WindowState state = null, IRequestModifier? modifier = null, string modifierId = null)
@@ -429,103 +450,12 @@ namespace Grayjay.ClientServer.Controllers
                 if (!(s is HLS.MediaSegment ms))
                     continue;
 
-                var key = (modifierId, ms.Uri);
-                lock (ExistingHlsProxies)
-                {
-                    if (ExistingHlsProxies.TryGetValue(key, out var cached))
-                    {
-                        ms.Uri = cached;
-                    }
-                    else
-                    {
-                        var proxiedUri = HttpProxy.Get(isLoopback).Add(new HttpProxyRegistryEntry()
-                        {
-                            Url = ms.Uri,
-                            FollowRedirects = true,
-                            RequestHeaderOptions = new RequestHeaderOptions()
-                            {
-                                HeadersToInject = new Dictionary<string, string>()
-                                {
-                                    { "Origin", null }
-                                }
-                            },
-                            ResponseHeaderOptions = new ResponseHeaderOptions()
-                            {
-                                InjectPermissiveCORS = true
-                            },
-                            RequestModifier = (modifier != null) ? (string url, HttpProxyRequest req) =>
-                            {
-                                var modified = modifier.ModifyRequest(url, req.Headers);
-                                var newReq = new HttpProxyRequest()
-                                {
-                                    Method = req.Method,
-                                    Path = req.Path,
-                                    QueryString = req.QueryString,
-                                    Version = req.Version,
-                                    Headers = modified?.Headers ?? req.Headers,
-                                    Options = req.Options?.Clone() ?? new HttpProxyRequestOptions()
-                                };
-
-                                newReq.Options.ImpersonateTarget = modified?.Options?.ImpersonateTarget ?? newReq.Options.ImpersonateTarget;
-                                return (modified?.Url ?? url, newReq);
-                            }
-                            : null
-                        }, ip);
-
-                        ExistingHlsProxies[key] = proxiedUri;
-                        ms.Uri = proxiedUri;
-                    }
-                }
+                ms.Uri = GetOrAddHlsProxyUri(isLoopback, ip, modifier, modifierId, ms.Uri);
             }
 
             if (!string.IsNullOrEmpty(hlsMediaPlaylist.MapUrl))
             {
-                var key = (modifierId, hlsMediaPlaylist.MapUrl);
-                lock (ExistingHlsProxies)
-                {
-                    if (ExistingHlsProxies.TryGetValue(key, out var cached))
-                    {
-                        hlsMediaPlaylist.MapUrl = cached;
-                    }
-                    else
-                    {
-                        var proxiedUri = HttpProxy.Get(isLoopback).Add(new HttpProxyRegistryEntry()
-                        {
-                            Url = hlsMediaPlaylist.MapUrl,
-                            FollowRedirects = true,
-                            RequestHeaderOptions = new RequestHeaderOptions()
-                            {
-                                HeadersToInject = new Dictionary<string, string>()
-                                {
-                                    { "Origin", null }
-                                }
-                            },
-                            ResponseHeaderOptions = new ResponseHeaderOptions()
-                            {
-                                InjectPermissiveCORS = true
-                            },
-                            RequestModifier = (modifier != null) ? (string url, HttpProxyRequest req) =>
-                            {
-                                var modified = modifier.ModifyRequest(url, req.Headers);
-                                var newReq = new HttpProxyRequest()
-                                {
-                                    Method = req.Method,
-                                    Path = req.Path,
-                                    QueryString = req.QueryString,
-                                    Version = req.Version,
-                                    Headers = modified?.Headers ?? req.Headers,
-                                    Options = req.Options?.Clone() ?? new HttpProxyRequestOptions()
-                                };
-
-                                newReq.Options.ImpersonateTarget = modified?.Options?.ImpersonateTarget ?? newReq.Options.ImpersonateTarget;
-                                return (modified?.Url ?? url, newReq);
-                            } : null
-                        }, ip);
-
-                        ExistingHlsProxies[key] = proxiedUri;
-                        hlsMediaPlaylist.MapUrl = proxiedUri;
-                    }
-                }
+                hlsMediaPlaylist.MapUrl = GetOrAddHlsProxyUri(isLoopback, ip, modifier, modifierId, hlsMediaPlaylist.MapUrl);
             }
 
             // Segment and map key lists share these instances, so rewriting in place covers every KEY line
@@ -536,55 +466,66 @@ namespace Grayjay.ClientServer.Controllers
                 if (!decryptionKey.KeyUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !decryptionKey.KeyUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                var key = (modifierId, decryptionKey.KeyUrl);
-                lock (ExistingHlsProxies)
-                {
-                    if (ExistingHlsProxies.TryGetValue(key, out var cached))
-                    {
-                        decryptionKey.KeyUrl = cached;
-                    }
-                    else
-                    {
-                        var proxiedUri = HttpProxy.Get(isLoopback).Add(new HttpProxyRegistryEntry()
-                        {
-                            Url = decryptionKey.KeyUrl,
-                            FollowRedirects = true,
-                            RequestHeaderOptions = new RequestHeaderOptions()
-                            {
-                                HeadersToInject = new Dictionary<string, string>()
-                                {
-                                    { "Origin", null }
-                                }
-                            },
-                            ResponseHeaderOptions = new ResponseHeaderOptions()
-                            {
-                                InjectPermissiveCORS = true
-                            },
-                            RequestModifier = (modifier != null) ? (string url, HttpProxyRequest req) =>
-                            {
-                                var modified = modifier.ModifyRequest(url, req.Headers);
-                                var newReq = new HttpProxyRequest()
-                                {
-                                    Method = req.Method,
-                                    Path = req.Path,
-                                    QueryString = req.QueryString,
-                                    Version = req.Version,
-                                    Headers = modified?.Headers ?? req.Headers,
-                                    Options = req.Options?.Clone() ?? new HttpProxyRequestOptions()
-                                };
-
-                                newReq.Options.ImpersonateTarget = modified?.Options?.ImpersonateTarget ?? newReq.Options.ImpersonateTarget;
-                                return (modified?.Url ?? url, newReq);
-                            } : null
-                        }, ip);
-
-                        ExistingHlsProxies[key] = proxiedUri;
-                        decryptionKey.KeyUrl = proxiedUri;
-                    }
-                }
+                decryptionKey.KeyUrl = GetOrAddHlsProxyUri(isLoopback, ip, modifier, modifierId, decryptionKey.KeyUrl);
             }
 
             return hlsMediaPlaylist;
+        }
+
+        private static string GetOrAddHlsProxyUri(bool isLoopback, IPAddress ip, IRequestModifier? modifier, string? modifierId, string targetUrl)
+        {
+            var key = (modifierId, targetUrl);
+            var proxy = HttpProxy.Get(isLoopback);
+            lock (ExistingHlsProxies)
+            {
+                if (ExistingHlsProxies.TryGetValue(key, out var cached) && proxy.Contains(cached.EntryId))
+                    return cached.ProxiedUri;
+
+                var entry = new HttpProxyRegistryEntry()
+                {
+                    Url = targetUrl,
+                    FollowRedirects = true,
+                    RequestHeaderOptions = new RequestHeaderOptions()
+                    {
+                        HeadersToInject = new Dictionary<string, string>()
+                        {
+                            { "Origin", null }
+                        }
+                    },
+                    ResponseHeaderOptions = new ResponseHeaderOptions()
+                    {
+                        InjectPermissiveCORS = true
+                    },
+                    RequestModifier = (modifier != null) ? (string url, HttpProxyRequest req) =>
+                    {
+                        var modified = modifier.ModifyRequest(url, req.Headers);
+                        var newReq = new HttpProxyRequest()
+                        {
+                            Method = req.Method,
+                            Path = req.Path,
+                            QueryString = req.QueryString,
+                            Version = req.Version,
+                            Headers = modified?.Headers ?? req.Headers,
+                            Options = req.Options?.Clone() ?? new HttpProxyRequestOptions()
+                        };
+
+                        newReq.Options.ImpersonateTarget = modified?.Options?.ImpersonateTarget ?? newReq.Options.ImpersonateTarget;
+                        return (modified?.Url ?? url, newReq);
+                    }
+                    : null
+                };
+
+                var proxiedUri = proxy.Add(entry, ip);
+                ExistingHlsProxies[key] = (proxiedUri, entry.Id);
+                ExistingHlsProxyOrder.Enqueue(key);
+                while (ExistingHlsProxies.Count > MaxCachedHlsProxies && ExistingHlsProxyOrder.Count > 0)
+                {
+                    var oldestKey = ExistingHlsProxyOrder.Dequeue();
+                    if (!oldestKey.Equals(key) && ExistingHlsProxies.Remove(oldestKey, out var evicted))
+                        proxy.Remove(evicted.EntryId);
+                }
+                return proxiedUri;
+            }
         }
 
 

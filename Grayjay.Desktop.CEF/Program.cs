@@ -471,7 +471,20 @@ namespace Grayjay.Desktop
             Console.WriteLine(Logger.FormatLogMessage(LogLevel.Info, nameof(Program), $"Log file path: {Path.Combine(Directories.Base, "log.txt")}"));
             Logger.LoadFromSettings();
 
-            FUTO.MDNS.Logger.LogCallback = (level, tag, message, ex) => Logger.Log((LogLevel)level, tag, message, ex);
+            var mdnsLogGate = new System.Collections.Concurrent.ConcurrentDictionary<string, DateTime>(StringComparer.Ordinal);
+            FUTO.MDNS.Logger.LogCallback = (level, tag, message, ex) =>
+            {
+                if (level == FUTO.MDNS.LogLevel.Error && message != null && message.StartsWith("Failed to send on ", StringComparison.Ordinal))
+                {
+                    var now = DateTime.UtcNow;
+                    if (mdnsLogGate.TryGetValue(message, out var lastLogged) && (now - lastLogged) < TimeSpan.FromMinutes(5))
+                        return;
+                    if (mdnsLogGate.Count > 128)
+                        mdnsLogGate.Clear();
+                    mdnsLogGate[message] = now;
+                }
+                Logger.Log((LogLevel)level, tag, message, ex);
+            };
             FUTO.MDNS.Logger.WillLog = (level) => Logger.WillLog((LogLevel)level);
             Engine.Logger.LogCallback = (level, tag, message, ex) => Logger.Log((LogLevel)level, tag, message, ex);
             Engine.Logger.WillLog = (level) => Logger.WillLog((LogLevel)level);
