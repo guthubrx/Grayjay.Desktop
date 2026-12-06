@@ -8,6 +8,8 @@ namespace Grayjay.ClientServer.LiveChat;
 
 public class LiveChatManager
 {
+    public const int MaxHistoryEvents = 2000;
+
     private readonly IPager<PlatformLiveEvent> _pager;
     private readonly List<PlatformLiveEvent> _history = new List<PlatformLiveEvent>();
     private readonly Dictionary<object, Action<List<PlatformLiveEvent>>> _followers = new Dictionary<object, Action<List<PlatformLiveEvent>>>();
@@ -190,6 +192,8 @@ public class LiveChatManager
         lock (_history)
         {
             _history.AddRange(events);
+            if (_history.Count > MaxHistoryEvents)
+                _history.RemoveRange(0, _history.Count - MaxHistoryEvents);
         }
 
         List<Action<List<PlatformLiveEvent>>> handlers;

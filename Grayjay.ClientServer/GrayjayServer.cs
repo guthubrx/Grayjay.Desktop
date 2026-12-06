@@ -52,7 +52,15 @@ namespace Grayjay.ClientServer
             if (Constants.App.Version > PackageBridge.AppVersion)
                 PackageBridge.AppVersion = Constants.App.Version;
 
-            var builder = WebApplication.CreateBuilder();
+            // Avoid ASP.NET Core attaching a recursive FileSystemWatcher on "/" when launched from macOS Finder/Dock.
+            Environment.SetEnvironmentVariable("DOTNET_HOSTBUILDER__RELOADCONFIGONCHANGE", "false");
+            var contentRoot = Directory.Exists(Constants.Directories.Base)
+                ? Constants.Directories.Base
+                : AppContext.BaseDirectory;
+            var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+            {
+                ContentRootPath = contentRoot
+            });
             builder.WebHost.ConfigureKestrel(serverOptions =>
             {
                 if (ServerMode)
