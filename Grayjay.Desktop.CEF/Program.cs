@@ -619,8 +619,11 @@ namespace Grayjay.Desktop
                     useSandbox = LinuxSandbox.ShouldUse(args);
                 string sandboxArg = useSandbox ? "" : "--no-sandbox ";
 
+                // JustCef does not answer assistive tools on macOS (no AXManualAccessibility handler),
+                // so the accessibility tree is only exposed when forced at launch.
+                string accessibilityArg = OperatingSystem.IsMacOS() ? "--force-renderer-accessibility " : "";
                 if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
-                    cefStartArgs = "--use-alloy-style " + rootCacheDirCmd + extraArgs;
+                    cefStartArgs = "--use-alloy-style " + accessibilityArg + rootCacheDirCmd + extraArgs;
                 else if (Environment.GetEnvironmentVariable("WAYLAND_DISPLAY") != null)
                     cefStartArgs = sandboxArg + rootCacheDirCmd + extraArgs;
                 else
