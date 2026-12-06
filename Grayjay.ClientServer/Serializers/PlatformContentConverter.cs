@@ -24,9 +24,39 @@ namespace Grayjay.ClientServer.Serializers
             PlatformContent content = typeDiscriminator switch
             {
                 ContentType.MEDIA => JsonSerializer.Deserialize<PlatformVideo>(ref reader)!,
-                _ => JsonSerializer.Deserialize<PlatformContent>(ref reader)
+                ContentType.POST => JsonSerializer.Deserialize<PlatformPost>(ref reader)!,
+                ContentType.ARTICLE => JsonSerializer.Deserialize<PlatformArticle>(ref reader)!,
+                ContentType.PLAYLIST => JsonSerializer.Deserialize<PlatformPlaylist>(ref reader)!,
+                ContentType.NESTED_VIDEO => JsonSerializer.Deserialize<PlatformNestedMedia>(ref reader)!,
+                ContentType.CHANNEL => JsonSerializer.Deserialize<PlatformAuthorContent>(ref reader)!,
+                ContentType.LOCKED => JsonSerializer.Deserialize<PlatformLockedContent>(ref reader)!,
+                _ => DeserializeFallback(ref reader, typeDiscriminator)
             };
             return content;
+        }
+
+        private static PlatformContent DeserializeFallback(ref Utf8JsonReader reader, ContentType contentType)
+        {
+            var fallback = JsonSerializer.Deserialize<DeserializedPlatformContent>(ref reader)
+                ?? new DeserializedPlatformContent();
+            fallback.SetContentType(contentType);
+            return fallback;
+        }
+
+        private sealed class DeserializedPlatformContent : PlatformContent
+        {
+            private ContentType _contentType = ContentType.UNKNOWN;
+
+            public override ContentType ContentType => _contentType;
+
+            public DeserializedPlatformContent() : base(null)
+            {
+            }
+
+            public void SetContentType(ContentType contentType)
+            {
+                _contentType = contentType;
+            }
         }
 
         private static ContentType ReadContentType(ref Utf8JsonReader reader)
@@ -48,7 +78,7 @@ namespace Grayjay.ClientServer.Serializers
                 reader.Skip();
             }
 
-            throw new JsonException("Expected property ContentType");
+            return ContentType.UNKNOWN;
         }
 
         private static ContentType ReadContentTypeValue(ref Utf8JsonReader reader)

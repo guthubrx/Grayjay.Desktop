@@ -75,20 +75,33 @@ namespace Grayjay.ClientServer.States
             return videos;
         }
 
+        private static PlatformContent? TryDeserializeCacheItem(DBSubscriptionCacheIndex item)
+        {
+            try
+            {
+                return item.Object;
+            }
+            catch (Exception ex)
+            {
+                Logger.w(TAG, $"Failed to deserialize cached subscription content [{item.ChannelUrl} / {item.Url}]: {ex.Message}");
+                return null;
+            }
+        }
+
         public static IPager<PlatformContent> GetChannelCachePager(string channelUrl)
         {
-            return _subscriptionCache.QueryPager(nameof(DBSubscriptionCacheIndex.ChannelUrl), channelUrl, 20, it => it.Object);
+            return _subscriptionCache.QueryPager(nameof(DBSubscriptionCacheIndex.ChannelUrl), channelUrl, 20, TryDeserializeCacheItem)!;
         }
 
         public static IPager<PlatformContent> GetAllChannelCachePager(IEnumerable<string> channelUrls)
         {
-            return _subscriptionCache.QueryInPager(nameof(DBSubscriptionCacheIndex.ChannelUrl), channelUrls, 20, it => it.Object);
+            return _subscriptionCache.QueryInPager(nameof(DBSubscriptionCacheIndex.ChannelUrl), channelUrls, 20, TryDeserializeCacheItem)!;
         }
 
         public static IPager<PlatformContent> GetChannelCachePager(IEnumerable<string> channelUrls, int pageSize = 20)
         {
             var pagers = new MultiChronoContentPager(
-                channelUrls.Select(url => _subscriptionCache.QueryPager(nameof(DBSubscriptionCacheIndex.ChannelUrl), url, pageSize, it => it.Object)),
+                channelUrls.Select(url => _subscriptionCache.QueryPager(nameof(DBSubscriptionCacheIndex.ChannelUrl), url, pageSize, TryDeserializeCacheItem)!),
                 false, pageSize);
 
             return new DedupContentPager(pagers, StatePlatform.GetEnabledClients().Select(client => client.ID));

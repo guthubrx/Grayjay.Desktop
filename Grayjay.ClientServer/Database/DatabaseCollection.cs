@@ -188,7 +188,7 @@ namespace Grayjay.ClientServer.Database
         public IPager<I> Pager(int pageSize)
             => new AdhocPager<I>(x => Page(x - 1, pageSize));
         public IPager<X> Pager<X>(int pageSize, Func<I, X> converter)
-            => new AdhocPager<X>(x => Page(x - 1, pageSize).Select(converter).ToArray());
+            => new AdhocPager<X>(x => Page(x - 1, pageSize).Select(converter).Where(item => item is not null).ToArray());
 
         public I[] QueryPage(string propertyName, object value, int page, int pageSize)
         {
@@ -202,7 +202,7 @@ namespace Grayjay.ClientServer.Database
         public IPager<I> QueryPager(string propertyName, object value, int pageSize)
             => new AdhocPager<I>(x => QueryPage(propertyName, value, x - 1, pageSize));
         public IPager<X> QueryPager<X>(string propertyName, object value, int pageSize, Func<I, X> converter)
-            => new AdhocPager<X>(x => QueryPage(propertyName, value, x - 1, pageSize).Select(converter).ToArray());
+            => new AdhocPager<X>(x => QueryPage(propertyName, value, x - 1, pageSize).Select(converter).Where(item => item is not null).ToArray());
 
         public I[] QueryLikePage(string propertyName, object value, int page, int pageSize)
         {
@@ -216,7 +216,7 @@ namespace Grayjay.ClientServer.Database
         public IPager<I> QueryLikePager(string propertyName, object value, int pageSize)
             => new AdhocPager<I>(x => QueryLikePage(propertyName, value, x - 1, pageSize));
         public IPager<X> QueryLikePager<X>(string propertyName, object value, int pageSize, Func<I, X> converter)
-            => new AdhocPager<X>(x => QueryLikePage(propertyName, value, x - 1, pageSize).Select(converter).ToArray());
+            => new AdhocPager<X>(x => QueryLikePage(propertyName, value, x - 1, pageSize).Select(converter).Where(item => item is not null).ToArray());
 
         public I[] QueryInPage(string propertyName, IEnumerable values, int page, int pageSize)
         {
@@ -230,7 +230,7 @@ namespace Grayjay.ClientServer.Database
         public IPager<I> QueryInPager(string propertyName, IEnumerable value, int pageSize)
             => new AdhocPager<I>(x => QueryInPage(propertyName, value, x - 1, pageSize));
         public IPager<X> QueryInPager<X>(string propertyName, IEnumerable value, int pageSize, Func<I, X> converter)
-            => new AdhocPager<X>(x => QueryInPage(propertyName, value, x - 1, pageSize).Select(converter).ToArray());
+            => new AdhocPager<X>(x => QueryInPage(propertyName, value, x - 1, pageSize).Select(converter).Where(item => item is not null).ToArray());
 
 
 
