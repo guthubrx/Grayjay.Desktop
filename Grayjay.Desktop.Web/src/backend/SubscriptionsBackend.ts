@@ -95,9 +95,10 @@ export abstract class SubscriptionsBackend {
     }
     
     static async subscriptionPagerLazy(updated: boolean = false): Promise<RefreshPager<IPlatformVideo>> {
-        const result = RefreshPager.fromMethodsRefresh<IPlatformVideo>("subs", ()=>this.subscriptionsLoadLazy(updated), this.subscriptionsNextPage);
-        (await result).nextPage();
-        return result;
+        const pager = await RefreshPager.fromMethodsRefresh<IPlatformVideo>("subs", ()=>this.subscriptionsLoadLazy(updated), this.subscriptionsNextPage);
+        if (pager.hasMore && pager.hadInitialUpdate$())
+            pager.nextPage().catch(() => {});
+        return pager;
     }
 
     static async subscriptionGroupPager(id: string, updated: boolean = false): Promise<Pager<IPlatformContent>> {

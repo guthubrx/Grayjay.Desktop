@@ -279,7 +279,7 @@ namespace Grayjay.Desktop.POC.Port.States
                 new PlaceholderPager<PlatformContent>(5, () => new PlatformContentPlaceholder("")), 
                 async (changedPager) =>
                 {
-                    var result = changedPager.AsPagerResult();
+                    var result = changedPager.AsPagerResult(x => x is PlatformVideo, y => StateHistory.AddVideoMetadata((PlatformVideo)y));
                     Logger.i(nameof(StateSubscriptions), $"Resolving {result.Results.Length} lazy results ({result.PagerID})");
                     await GrayjayServer.Instance.WebSocket.Broadcast(result, "PagerUpdated", changedPager.ID);
                 }, 20);
@@ -627,24 +627,25 @@ namespace Grayjay.Desktop.POC.Port.States
 
             public void SetFeed(IPager<PlatformContent> feed)
             {
+                Action<Exception?> handlers;
                 lock (LockObject)
                 {
                     Feed = feed.AsReusable();
                     LastUpdate = DateTime.Now;
-                    OnUpdatedOnce?.Invoke(null);
-                    if(OnUpdatedOnce != null)
-                        foreach (var ev in OnUpdatedOnce?.GetInvocationList())
-                            OnUpdatedOnce -= (Action<Exception?>)ev;
+                    handlers = OnUpdatedOnce;
+                    OnUpdatedOnce = null;
                 }
+                handlers?.Invoke(null);
             }
             public void SetFeedException(Exception ex)
             {
+                Action<Exception?> handlers;
                 lock (LockObject)
                 {
-                    OnUpdatedOnce?.Invoke(ex);
-                    foreach (var ev in OnUpdatedOnce?.GetInvocationList())
-                        OnUpdatedOnce -= (Action<Exception?>)ev;
+                    handlers = OnUpdatedOnce;
+                    OnUpdatedOnce = null;
                 }
+                handlers?.Invoke(ex);
             }
 
             public void SetProgress(int progress, int total)

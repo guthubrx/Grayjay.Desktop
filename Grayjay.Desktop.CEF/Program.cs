@@ -429,6 +429,9 @@ namespace Grayjay.Desktop
 
         static async Task Main(string[] args)
         {
+            if (OperatingSystem.IsMacOS() && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DOTNET_SYSTEM_NET_DISABLEIPV6")))
+                AppContext.SetSwitch("System.Net.DisableIPv6", true);
+
             try
             {
                 await EntryPoint(args);

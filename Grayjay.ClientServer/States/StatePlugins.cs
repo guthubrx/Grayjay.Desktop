@@ -111,7 +111,7 @@ namespace Grayjay.Desktop.POC.Port.States
                 .Where(client => client.ID != StateDeveloper.DEV_ID && client.Descriptor.AppSettings.CheckForUpdate).ToList();
 
             var installed = await Task.WhenAll(clients.Select(client =>
-                StateApp.ThreadPool.Run<bool>(() =>
+                Task.Run<bool>(() =>
                 {
                     if (!CheckForUpdate(client.Config)) return false;
                     PluginConfig? update;

@@ -107,6 +107,72 @@ namespace Grayjay.Desktop.Tests
             }
         }
 
+        [TestMethod]
+        public void HasActivePluginForSubscription_UsesPluginIdWithoutCallingFallback()
+        {
+            var enabled = new HashSet<string>(StringComparer.Ordinal) { "plugin-yt" };
+            var sub = new Grayjay.ClientServer.Subscriptions.Subscription(new Grayjay.Engine.Models.Channel.PlatformChannel
+            {
+                ID = new Grayjay.Engine.Models.General.PlatformID { Platform = "YouTube", Value = "UC123", PluginID = "plugin-yt" },
+                Url = "https://www.youtube.com/channel/UC123",
+                Name = "Test Channel"
+            });
+            bool fallbackCalled = false;
+
+            bool active = Grayjay.ClientServer.States.StateCache.HasActivePluginForSubscription(sub, enabled, _ =>
+            {
+                fallbackCalled = true;
+                return true;
+            });
+
+            Assert.IsTrue(active);
+            Assert.IsFalse(fallbackCalled, "PluginID lookup must not call V8 urlFallback");
+        }
+
+        [TestMethod]
+        public void HasActivePluginForSubscription_ReturnsFalseForDisabledPluginIdWithoutFallback()
+        {
+            var enabled = new HashSet<string>(StringComparer.Ordinal) { "plugin-other" };
+            var sub = new Grayjay.ClientServer.Subscriptions.Subscription(new Grayjay.Engine.Models.Channel.PlatformChannel
+            {
+                ID = new Grayjay.Engine.Models.General.PlatformID { Platform = "YouTube", Value = "UC123", PluginID = "plugin-yt" },
+                Url = "https://www.youtube.com/channel/UC123",
+                Name = "Test Channel"
+            });
+            bool fallbackCalled = false;
+
+            bool active = Grayjay.ClientServer.States.StateCache.HasActivePluginForSubscription(sub, enabled, _ =>
+            {
+                fallbackCalled = true;
+                return true;
+            });
+
+            Assert.IsFalse(active);
+            Assert.IsFalse(fallbackCalled);
+        }
+
+        [TestMethod]
+        public void HasActivePluginForSubscription_FallsBackToUrlWhenPluginIdMissing()
+        {
+            var enabled = new HashSet<string>(StringComparer.Ordinal) { "plugin-yt" };
+            var sub = new Grayjay.ClientServer.Subscriptions.Subscription(new Grayjay.Engine.Models.Channel.PlatformChannel
+            {
+                ID = new Grayjay.Engine.Models.General.PlatformID { Platform = "YouTube", Value = "UC123", PluginID = "" },
+                Url = "https://www.youtube.com/channel/UC123",
+                Name = "Test Channel"
+            });
+            bool fallbackCalled = false;
+
+            bool active = Grayjay.ClientServer.States.StateCache.HasActivePluginForSubscription(sub, enabled, url =>
+            {
+                fallbackCalled = true;
+                return url.Contains("youtube.com");
+            });
+
+            Assert.IsTrue(active);
+            Assert.IsTrue(fallbackCalled);
+        }
+
         private static string CreateTemporaryDirectory()
         {
             string path = Path.Combine(Path.GetTempPath(), "grayjay-subscription-bootstrap-" + Guid.NewGuid().ToString("N"));

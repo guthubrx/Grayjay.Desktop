@@ -170,12 +170,12 @@ namespace Grayjay.Desktop.Tests
         {
             var prepared = new DetailsController.DetailsState();
             var active = new DetailsController.DetailsState();
-            prepared.SetCachedDash(2, 3, -1, null, Task.FromResult("prepared-dash"));
+            prepared.SetCachedDash(2, 3, -1, false, null, Task.FromResult("prepared-dash"));
 
             active.AdoptPreparedMedia(prepared);
 
-            Assert.AreEqual("prepared-dash", await active.GetCachedDashTask(2, 3, -1, null)!);
-            Assert.IsNull(prepared.GetCachedDashTask(2, 3, -1, null));
+            Assert.AreEqual("prepared-dash", await active.GetCachedDashTask(2, 3, -1, false, null)!);
+            Assert.IsNull(prepared.GetCachedDashTask(2, 3, -1, false, null));
         }
     }
 }

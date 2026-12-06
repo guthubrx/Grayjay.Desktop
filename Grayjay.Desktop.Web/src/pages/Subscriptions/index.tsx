@@ -1,4 +1,4 @@
-import { createSignal, type Component, For, createResource, Show, createEffect, createMemo, Accessor } from 'solid-js';
+import { createSignal, type Component, For, createResource, Show, createEffect, createMemo, Accessor, onCleanup } from 'solid-js';
 import styles from './index.module.css';
 import { SubscriptionsBackend } from '../../backend/SubscriptionsBackend';
 import SearchBar from '../../components/topbars/SearchBar';
@@ -84,7 +84,13 @@ const SubscriptionsPage: Component = () => {
   let [selectedGroup$, setSelectedGroup] = createSignal<string>();
 
   StateWebsocket.registerHandlerNew("subProgress", (packet)=>{
-    setSubProgress(packet.payload.progress / packet.payload.total);
+    const activeScope = selectedGroup$() ?? "global";
+    if (packet.id && packet.id !== activeScope)
+      return;
+    const total = packet.payload?.total ?? 0;
+    const progress = packet.payload?.progress ?? 0;
+    if (total > 0)
+      setSubProgress(progress / total);
   }, "subsbar");
   StateWebsocket.registerHandlerNew("SubscriptionGroupsChanged", (packet)=>{
     subGroupsResource.refetch()
@@ -92,8 +98,14 @@ const SubscriptionsPage: Component = () => {
   StateWebsocket.registerHandlerNew("SubscriptionsChanged", (packet)=>{
     subsResource.refetch();
   }, "subsbar");
+  onCleanup(() => {
+    StateWebsocket.unregisterHandler("subProgress", "subsbar");
+    StateWebsocket.unregisterHandler("SubscriptionGroupsChanged", "subsbar");
+    StateWebsocket.unregisterHandler("SubscriptionsChanged", "subsbar");
+  });
 
   let doUpdate = false;
+  let doGroupUpdate = false;
   const [subs$, subsResource] = createResourceDefault(async () => [], async () => {
     const subscriptions = await SubscriptionsBackend.subscriptions();
     if (subscriptions.length > 0)
@@ -121,16 +133,34 @@ const SubscriptionsPage: Component = () => {
   const [subPager$, subPagerResource] = createResourceDefault(async () => {
     const shouldUpdate = doUpdate;
     doUpdate = false;
-    const subscriptionPager = await SubscriptionsBackend.subscriptionPagerLazy(shouldUpdate);
+    return await SubscriptionsBackend.subscriptionPagerLazy(shouldUpdate);
+  });
+  let lastSyncedLivePagerId: string | undefined;
+  createEffect(() => {
+    const livePager = subPager$();
+    if (!livePager || !livePager.hadInitialUpdate$())
+      return;
+    if (livePager.id && livePager.id === lastSyncedLivePagerId)
+      return;
+    lastSyncedLivePagerId = livePager.id;
+    setSubProgress(1);
+    if (livePager.data.length > 0)
+      saveStoredArray(STORAGE_SUBSCRIPTION_CACHE, livePager.data, SUBSCRIPTION_CACHE_SIZE);
     subPagerCacheResource.refetch();
-    return subscriptionPager;
   });
   const [subGroupPager$, subGroupPagerResource] = createResourceDefault(async () => {
     const id = selectedGroup$();
     if(!id)
       return undefined;
 
-    return await SubscriptionsBackend.subscriptionGroupPager(id, false);
+    const shouldUpdate = doGroupUpdate;
+    doGroupUpdate = false;
+    try {
+      return await SubscriptionsBackend.subscriptionGroupPager(id, shouldUpdate);
+    } finally {
+      if (shouldUpdate)
+        setSubProgress(1);
+    }
   });
   const [filterPager$, filterPagerResource] = createResourceDefault(async () => {
     const url = selectedCreators$();
@@ -266,7 +296,14 @@ const SubscriptionsPage: Component = () => {
   }
 
   function reloadSubscriptions(update: boolean) {
+    if (selectedGroup$()) {
+      doGroupUpdate = update;
+      if (update) setSubProgress(0.02);
+      subGroupPagerResource.refetch();
+      return;
+    }
     doUpdate = update;
+    if (update) setSubProgress(0.02);
     subPagerResource.refetch();
   }
   function newSubscriptionGroup() {
