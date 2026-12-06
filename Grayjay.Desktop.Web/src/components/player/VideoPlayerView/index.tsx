@@ -1438,7 +1438,7 @@ const VideoPlayerView: Component<VideoProps> = (props) => {
         startSource(sourceUrl, mediaType, shouldResume, startTime, drm, currentVolume, helper);
     };
 
-    const startSource = (sourceUrl: string | undefined, mediaType: string | undefined, shouldResume: boolean | undefined, startTime: Duration | undefined, drm: ISourceDrm | undefined, currentVolume: number, helper: boolean) => {
+    const startSource = async (sourceUrl: string | undefined, mediaType: string | undefined, shouldResume: boolean | undefined, startTime: Duration | undefined, drm: ISourceDrm | undefined, currentVolume: number, helper: boolean) => {
         setProtectedPlaybackMessage(undefined);
         if (sourceUrl && mediaType && videoElement) {
             setIsLoading(helper && !!drm);
