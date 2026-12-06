@@ -138,14 +138,14 @@ namespace Grayjay.ClientServer.Subscriptions.Algorithms
                 }
                 catch (Exception ex)
                 {
-                    Exception nonRuntimeEx = ex;// findNonRuntimeException(ex.InnerException);
+                    Exception nonRuntimeEx = ex is AggregateException agg && agg.InnerException != null ? agg.InnerException : ex;
                     if (nonRuntimeEx != null && (nonRuntimeEx is PluginException || nonRuntimeEx is ChannelException))
                     {
                         exs.Add(nonRuntimeEx);
                     }
                     else
                     {
-                        throw ex.InnerException ?? ex;
+                        throw nonRuntimeEx;
                     }
                 }
             }
@@ -231,8 +231,8 @@ namespace Grayjay.ClientServer.Subscriptions.Algorithms
                     {
                         var sub = entry.Any() ? entry.First().Task.Sub : null;
                         var liveTasks = entry.Where(result => !result.Task.FromCache).ToList();
-                        var cachedTasks = entry.Where(result => result.Task.FromCache);
-                        var failedLiveTasks = liveTasks.Where(x => x.Exception != null);
+                        var cachedTasks = entry.Where(result => result.Task.FromCache).ToList();
+                        var failedLiveTasks = liveTasks.Where(x => x.Exception != null).ToList();
                         liveTasks = liveTasks.Where(x => x.Exception == null).ToList();
                         if (failedLiveTasks.Any())
                         {
@@ -244,7 +244,12 @@ namespace Grayjay.ClientServer.Subscriptions.Algorithms
                         innerLivePager.Initialize();
                         var livePager = liveTasks.Any() ? StateCache.CachePagerResults(innerLivePager, it => SetNewCacheHit(sub, it)) : null;
 
-                        IPager<PlatformContent> cachedPager = cachedTasks.Any() ? new MultiChronoContentPager(cachedTasks.Select(result => result.Pager).ToList(), true) : null;
+                        var cachedPagers = cachedTasks
+                            .Where(result => result.Pager != null)
+                            .Select(result => result.Pager)
+                            .Concat(failedLiveTasks.Where(result => result.Pager != null).Select(result => result.Pager))
+                            .ToList();
+                        IPager<PlatformContent> cachedPager = cachedPagers.Any() ? new MultiChronoContentPager(cachedPagers, true) : null;
                         if (cachedPager != null && cachedPager is MultiPager<PlatformContent> mcp)
                             mcp.Initialize();
 
@@ -275,226 +280,243 @@ namespace Grayjay.ClientServer.Subscriptions.Algorithms
             return new Result(new DedupContentPager(pager), exs);
         }
 
+        public static Task<SubscriptionTaskResult> RunPooledTask(Action<Action> enqueue, Func<SubscriptionTaskResult> work, SubscriptionTask fallbackTask)
+        {
+            var source = new TaskCompletionSource<SubscriptionTaskResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            enqueue(() =>
+            {
+                try
+                {
+                    var result = work();
+                    source.TrySetResult(result);
+                }
+                catch (Exception ex)
+                {
+                    source.TrySetException(ex);
+                }
+                finally
+                {
+                    if (!source.Task.IsCompleted)
+                        source.TrySetResult(new SubscriptionTaskResult(fallbackTask, null, null));
+                }
+            });
+            return source.Task;
+        }
+
+        private static IPager<PlatformContent> TryGetChannelCachePager(string channelUrl, string channelName)
+        {
+            try
+            {
+                return StateCache.GetChannelCachePager(channelUrl);
+            }
+            catch (Exception ex)
+            {
+                Logger.e(nameof(StateSubscriptions), $"Channel [{channelName}] cache pager failed", ex);
+                return new EmptyPager<PlatformContent>();
+            }
+        }
+
+        private static bool IsPluginIgnored(List<string> failedPlugins, string pluginId)
+        {
+            if (string.IsNullOrEmpty(pluginId))
+                return false;
+            lock (failedPlugins)
+            {
+                return failedPlugins.Contains(pluginId);
+            }
+        }
+
+        private static void RecordFailedPlugin(List<string> failedPlugins, Exception ex)
+        {
+            var inner = ex.InnerException;
+            var capEx = ex as ScriptCaptchaRequiredException ?? inner as ScriptCaptchaRequiredException;
+            if (capEx != null)
+            {
+                lock (failedPlugins)
+                {
+                    if (capEx.Config is PluginConfig && !failedPlugins.Contains(capEx.Config.ID))
+                    {
+                        Logger.w(nameof(StateSubscriptions), $"Subscriptions ignoring plugin [{capEx.Config.Name}] due to Captcha");
+                        failedPlugins.Add(capEx.Config.ID);
+                    }
+                }
+                return;
+            }
+
+            var loginEx = ex as ScriptLoginRequiredException ?? inner as ScriptLoginRequiredException;
+            if (loginEx != null)
+            {
+                bool added = false;
+                lock (failedPlugins)
+                {
+                    if (loginEx.Config is PluginConfig && !failedPlugins.Contains(loginEx.Config.ID))
+                    {
+                        Logger.w(nameof(StateSubscriptions), $"Subscriptions ignoring plugin [{loginEx.Config.Name}] due to expired login: {loginEx.Message}");
+                        failedPlugins.Add(loginEx.Config.ID);
+                        added = true;
+                    }
+                }
+                if (added)
+                {
+                    try
+                    {
+                        StateUI.Toast($"[{loginEx.Config.Name}] session expired: reconnect in Sources");
+                    }
+                    catch { }
+                }
+                return;
+            }
+
+            var critEx = ex as ScriptCriticalException ?? inner as ScriptCriticalException;
+            if (critEx != null)
+            {
+                lock (failedPlugins)
+                {
+                    if (critEx.Config is PluginConfig && !failedPlugins.Contains(critEx.Config.ID))
+                    {
+                        Logger.w(nameof(StateSubscriptions), $"Subscriptions ignoring plugin [{critEx.Config.Name}] due to critical exception:\n{critEx.Message}");
+                        failedPlugins.Add(critEx.Config.ID);
+                    }
+                }
+            }
+        }
+
+        private SubscriptionTaskResult ExecuteSingleSubscriptionTask(
+            SubscriptionTask task,
+            bool allowPeek,
+            List<string> failedPlugins,
+            List<string> cachedChannels,
+            ref int finished,
+            int totalTasks)
+        {
+            if (allowPeek && task.FromPeek)
+            {
+                try
+                {
+                    var peekResults = StatePlatform.PeekChannelContents(task.Client, task.Url, task.Type);
+                    var mostRecent = peekResults.FirstOrDefault();
+                    task.Sub.LastPeekVideo = mostRecent?.DateTime ?? DateTime.MinValue;
+                    task.Sub.SaveAsync();
+                    var cacheItems = peekResults.Where(x => x.DateTime != default(DateTime) && x.DateTime > task.Sub.LastVideoUpdate);
+                    foreach (var item in cacheItems)
+                    {
+                        if (item.Author.Thumbnail == null || item.Author.Thumbnail.Length == 0)
+                            item.Author.Thumbnail = task.Sub.Channel.Thumbnail;
+                    }
+                    StateCache.CacheContents(cacheItems, false);
+                }
+                catch (Exception ex)
+                {
+                    Logger.e(nameof(SubscriptionsTaskFetchAlgorithm), $"Subscription peek [{task.Sub.Channel.Name}] failed", ex);
+                }
+            }
+
+            if (task.FromCache || (allowPeek && task.FromPeek))
+            {
+                bool shouldLoadCache = false;
+                lock (cachedChannels)
+                {
+                    if (!cachedChannels.Contains(task.Url))
+                    {
+                        cachedChannels.Add(task.Url);
+                        shouldLoadCache = true;
+                    }
+                }
+                SetProgress(Interlocked.Increment(ref finished), totalTasks);
+                if (!shouldLoadCache)
+                    return new SubscriptionTaskResult(task, null, null);
+                return new SubscriptionTaskResult(task, TryGetChannelCachePager(task.Url, task.Sub.Channel.Name), null);
+            }
+
+            if (IsPluginIgnored(failedPlugins, task.Client.ID))
+            {
+                SetProgress(Interlocked.Increment(ref finished), totalTasks);
+                if (!WithCacheFallback)
+                    return new SubscriptionTaskResult(task, null, null);
+
+                bool shouldLoadCache = false;
+                lock (cachedChannels)
+                {
+                    if (!cachedChannels.Contains(task.Sub.Channel.Url))
+                    {
+                        cachedChannels.Add(task.Sub.Channel.Url);
+                        shouldLoadCache = true;
+                    }
+                }
+                if (!shouldLoadCache)
+                    return new SubscriptionTaskResult(task, null, null);
+
+                task.FromCache = true;
+                return new SubscriptionTaskResult(task, TryGetChannelCachePager(task.Sub.Channel.Url, task.Sub.Channel.Name), null);
+            }
+
+            try
+            {
+                Stopwatch watch = new Stopwatch();
+                watch.Start();
+                var pager = StatePlatform.GetChannelContent(task.Client,
+                    task.Url, task.Type, ResultCapabilities.ORDER_CHONOLOGICAL);
+
+                var initialPage = pager.GetResults();
+                task.Sub.UpdateSubscriptionState(task.Type, initialPage);
+                task.Sub.Save();
+
+                SetProgress(Interlocked.Increment(ref finished), totalTasks);
+                watch.Stop();
+
+                Logger.i("StateSubscriptions", $"Subscription [{task.Sub.Channel.Name}]:{task.Type} results in {watch.ElapsedMilliseconds}ms");
+                return new SubscriptionTaskResult(task, pager, null);
+            }
+            catch (Exception ex)
+            {
+                Logger.e(nameof(StateSubscriptions), $"Subscription [{task.Sub.Channel.Name}] failed", ex);
+                var channelEx = new ChannelException(task.Sub.Channel, ex);
+                SetProgress(Interlocked.Increment(ref finished), totalTasks);
+
+                RecordFailedPlugin(failedPlugins, ex);
+
+                if (!WithCacheFallback)
+                    throw channelEx;
+
+                bool shouldLoadCache = false;
+                lock (cachedChannels)
+                {
+                    if (!cachedChannels.Contains(task.Sub.Channel.Url))
+                    {
+                        cachedChannels.Add(task.Sub.Channel.Url);
+                        shouldLoadCache = true;
+                    }
+                }
+                Logger.i(nameof(StateSubscriptions), $"Channel {task.Sub.Channel.Name} failed, substituting with cache");
+                var fallbackPager = shouldLoadCache
+                    ? TryGetChannelCachePager(task.Sub.Channel.Url, task.Sub.Channel.Name)
+                    : null;
+                return new SubscriptionTaskResult(task, fallbackPager, ex);
+            }
+        }
+
         public List<Task<SubscriptionTaskResult>> ExecuteSubscriptionTasks(List<SubscriptionTask> tasks, List<string> failedPlugins, List<string> cachedChannels)
         {
-            var forkTasks = new List<Task<SubscriptionTaskResult>>();
-            var finished = 0;
+            var forkTasks = new List<Task<SubscriptionTaskResult>>(tasks.Count);
+            int totalTasks = tasks.Count;
+            int finished = 0;
 
             foreach (var task in tasks)
             {
-                Task<SubscriptionTaskResult> forkTask = null;
+                Task<SubscriptionTaskResult> forkTask;
 
                 if (_pool == null)
                 {
                     forkTask = new Task<SubscriptionTaskResult>(() =>
-                    {
-                        if(task.FromPeek)
-                        {
-                            try
-                            {
-                                var peekResults = StatePlatform.PeekChannelContents(task.Client, task.Url, task.Type);
-                                var mostRecent = peekResults.FirstOrDefault();
-                                task.Sub.LastPeekVideo = mostRecent?.DateTime ?? DateTime.MinValue;
-                                task.Sub.SaveAsync();
-                                var cacheItems = peekResults.Where(x => x.DateTime != default(DateTime) && x.DateTime > task.Sub.LastVideoUpdate);
-                                foreach(var item in cacheItems)
-                                {
-                                    if (item.Author.Thumbnail == null || item.Author.Thumbnail.Length == 0)
-                                        item.Author.Thumbnail = task.Sub.Channel.Thumbnail;
-                                }
-                                StateCache.CacheContents(cacheItems, false);
-                            }
-                            catch(Exception ex)
-                            {
-                                Logger.e(nameof(SubscriptionsTaskFetchAlgorithm), $"Subscription peek [{task.Sub.Channel.Name}] failed", ex);
-                            }
-                        }
-
-                        lock (cachedChannels)
-                        {
-                            if (task.FromCache || task.FromPeek)
-                            {
-                                finished++;
-                                SetProgress(finished, forkTasks.Count);
-                                if (cachedChannels.Contains(task.Url))
-                                {
-                                    return new SubscriptionTaskResult(task, null, null);
-                                }
-                                else
-                                {
-                                    cachedChannels.Add(task.Url);
-                                    return new SubscriptionTaskResult(task, StateCache.GetChannelCachePager(task.Url), null);
-                                }
-                            }
-                        }
-
-                        var shouldIgnore = failedPlugins.Contains(task.Client.ID);
-                        if (shouldIgnore)
-                        {
-                            return new SubscriptionTaskResult(task, null, null); //skipped
-                        }
-
-                        Exception taskEx = null;
-                        IPager<PlatformContent> pager = null;
-                        try
-                        {
-                            Stopwatch watch = new Stopwatch();
-                            watch.Start();
-                            pager = StatePlatform.GetChannelContent(task.Client,
-                                task.Url, task.Type, ResultCapabilities.ORDER_CHONOLOGICAL);
-
-                            var initialPage = pager.GetResults();
-                            task.Sub.UpdateSubscriptionState(task.Type, initialPage);
-                            task.Sub.Save();
-
-                            finished++;
-                            SetProgress(finished, forkTasks.Count);
-                            watch.Stop();
-
-                            Logger.i("StateSubscriptions", $"Subscription [{task.Sub.Channel.Name}]:{task.Type} results in {watch.ElapsedMilliseconds}ms");
-                            return new SubscriptionTaskResult(task, pager, null);
-                        }
-                        catch (Exception ex)
-                        {
-                            Logger.e(nameof(StateSubscriptions), $"Subscription [{task.Sub.Channel.Name}] failed", ex);
-                            var channelEx = new ChannelException(task.Sub.Channel, ex);
-                            finished++;
-                            SetProgress(finished, forkTasks.Count);
-
-                            if (ex is ScriptCaptchaRequiredException capEx)
-                            {
-                                lock (failedPlugins)
-                                {
-                                    if (capEx.Config is PluginConfig && !failedPlugins.Contains(capEx.Config.ID))
-                                    {
-                                        Logger.w(nameof(StateSubscriptions), $"Subscriptions ignoring plugin [{capEx.Config.Name}] due to Captcha");
-                                        failedPlugins.Add(capEx.Config.ID);
-                                    }
-                                }
-                            }
-                            else if (ex is ScriptCriticalException critEx)
-                            {
-                                lock (failedPlugins)
-                                {
-                                    if (critEx.Config is PluginConfig && !failedPlugins.Contains(critEx.Config.ID))
-                                    {
-                                        Logger.w(nameof(StateSubscriptions), $"Subscriptions ignoring plugin [{critEx.Config.Name}] due to critical exception:\n{ex.Message}");
-                                        failedPlugins.Add(critEx.Config.ID);
-                                    }
-                                }
-                            }
-
-                            if (!WithCacheFallback)
-                                throw channelEx;
-                            else
-                            {
-                                Logger.i(nameof(StateSubscriptions), $"Channel {task.Sub.Channel.Name} failed, substituting with cache");
-                                pager = StateCache.GetChannelCachePager(task.Sub.Channel.Url);
-                                taskEx = ex;
-                                return new SubscriptionTaskResult(task, pager, taskEx);
-                            }
-                        }
-                    });
-
+                        ExecuteSingleSubscriptionTask(task, true, failedPlugins, cachedChannels, ref finished, totalTasks));
                     forkTask.Start();//TODO: Threadpooled
                 }
                 else
                 {
-                    TaskCompletionSource<SubscriptionTaskResult> source = new TaskCompletionSource<SubscriptionTaskResult>();
-                    Action act = () =>
-                    {
-                        lock (cachedChannels)
-                        {
-                            if (task.FromCache)
-                            {
-                                finished++;
-                                SetProgress(finished, forkTasks.Count);
-                                if (cachedChannels.Contains(task.Url))
-                                {
-                                    source.SetResult(new SubscriptionTaskResult(task, null, null));
-                                    return;
-                                }
-                                else
-                                {
-                                    cachedChannels.Add(task.Url);
-                                    source.SetResult(new SubscriptionTaskResult(task, StateCache.GetChannelCachePager(task.Url), null));
-                                    return;
-                                }
-                            }
-                        }
-
-                        var shouldIgnore = failedPlugins.Contains(task.Client.ID);
-                        if (shouldIgnore)
-                        {
-                            source.SetResult(new SubscriptionTaskResult(task, null, null)); //skipped
-                            return;
-                        }
-
-                        Exception taskEx = null;
-                        IPager<PlatformContent> pager = null;
-                        try
-                        {
-                            Stopwatch watch = new Stopwatch();
-                            watch.Start();
-                            pager = StatePlatform.GetChannelContent(task.Client,
-                                task.Url, task.Type, ResultCapabilities.ORDER_CHONOLOGICAL);
-
-                            var initialPage = pager.GetResults();
-                            task.Sub.UpdateSubscriptionState(task.Type, initialPage);
-                            task.Sub.Save();
-
-                            finished++;
-                            SetProgress(finished, forkTasks.Count);
-                            watch.Stop();
-
-                            Logger.i("StateSubscriptions", $"Subscription [{task.Sub.Channel.Name}]:{task.Type} results in {watch.ElapsedMilliseconds}ms");
-                            source.SetResult(new SubscriptionTaskResult(task, pager, null));
-                            return;
-                        }
-                        catch (Exception ex)
-                        {
-                            Logger.e(nameof(StateSubscriptions), $"Subscription [{task.Sub.Channel.Name}] failed", ex);
-                            var channelEx = new ChannelException(task.Sub.Channel, ex);
-                            finished++;
-                            SetProgress(finished, forkTasks.Count);
-
-                            if (ex is ScriptCaptchaRequiredException capEx)
-                            {
-                                lock (failedPlugins)
-                                {
-                                    if (capEx.Config is PluginConfig && !failedPlugins.Contains(capEx.Config.ID))
-                                    {
-                                        Logger.w(nameof(StateSubscriptions), $"Subscriptions ignoring plugin [{capEx.Config.Name}] due to Captcha");
-                                        failedPlugins.Add(capEx.Config.ID);
-                                    }
-                                }
-                            }
-                            else if (ex is ScriptCriticalException critEx)
-                            {
-                                lock (failedPlugins)
-                                {
-                                    if (critEx.Config is PluginConfig && !failedPlugins.Contains(critEx.Config.ID))
-                                    {
-                                        Logger.w(nameof(StateSubscriptions), $"Subscriptions ignoring plugin [{critEx.Config.Name}] due to critical exception:\n{ex.Message}");
-                                        failedPlugins.Add(critEx.Config.ID);
-                                    }
-                                }
-                            }
-
-                            if (!WithCacheFallback)
-                                throw channelEx;
-                            else
-                            {
-                                Logger.i(nameof(StateSubscriptions), $"Channel {task.Sub.Channel.Name} failed, substituting with cache");
-                                pager = StateCache.GetChannelCachePager(task.Sub.Channel.Url);
-                                taskEx = ex;
-                                source.SetResult(new SubscriptionTaskResult(task, pager, taskEx));
-                                return;
-                            }
-                        }
-                    };
-                    _pool.Run(act);
-                    forkTask = source.Task;
+                    forkTask = RunPooledTask(
+                        action => _pool.Run(action),
+                        () => ExecuteSingleSubscriptionTask(task, false, failedPlugins, cachedChannels, ref finished, totalTasks),
+                        task);
                 }
                 forkTasks.Add(forkTask);
             }
